@@ -15,7 +15,7 @@ updates:
       interval: 'weekly'
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     commit-message:
       prefix: 'chore'
     ignore:
@@ -52,7 +52,7 @@ updates:
       interval: 'weekly'
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     commit-message:
       prefix: 'chore'
     groups:
@@ -90,6 +90,6 @@ updates:
       - dependency-name: 'node'
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 10
+    open-pull-requests-limit: 0
     commit-message:
       prefix: 'chore'
