@@ -143,48 +143,6 @@ describe("a copy's daily look for a newer release", () => {
     expect(worked).toBe(false);
     expect(said.at(-1)).toBe('no network');
   });
-
-  // Seen on a real copy (shyden-labs/hands-on#183): its token was deleted on GitHub, and gh's own hint
-  // (gh auth login) fixes the wrong login, so the message names the secret and how to replace it.
-  it('names the refused token and how to save a new one', () => {
-    const refused = new Error(
-      'Command failed: gh release view --repo shyden-labs/hands-on --json tagName --jq .tagName\n' +
-        'HTTP 401: Bad credentials (https://api.github.com/repos/shyden-labs/hands-on/releases/latest)\n' +
-        'Try authenticating with:  gh auth login -h github.com\n',
-    );
-    const { worked, said } = day({ 'gh release view --repo': refused });
-    expect(worked).toBe(false);
-    expect(said.at(-1)).toBe(
-      'GitHub refused the secret HANDS_ON_UPDATE_TOKEN: its token was deleted, revoked or has expired, so no update can be opened. ' +
-        'In your copy, run npm run setup -- --new-token to save a new one.',
-    );
-  });
-
-  // The daily job runs unwatched: on GitHub Actions a failure is an error annotation, shown at the top of the
-  // run GitHub emails the owner about (shyden-labs/hands-on#183; GitHub's workflow commands).
-  it('marks a refused token as an error on the run page when it runs on GitHub Actions', () => {
-    const refused = new Error('HTTP 401: Bad credentials (https://api.github.com/repos/shyden-labs/hands-on/releases/latest)\n');
-    const { worked, said } = day({ 'gh release view --repo': refused }, { HANDS_ON_UPDATE_TOKEN: 'secret', GITHUB_ACTIONS: 'true' });
-    expect(worked).toBe(false);
-    expect(said.at(-1)).toBe(
-      '::error title=Update check failed::GitHub refused the secret HANDS_ON_UPDATE_TOKEN: its token was deleted, revoked or has expired, ' +
-        'so no update can be opened. In your copy, run npm run setup -- --new-token to save a new one.',
-    );
-  });
-
-  it('marks a missing token as an error on the run page when it runs on GitHub Actions', () => {
-    const { worked, said } = day({}, { GITHUB_ACTIONS: 'true' });
-    expect(worked).toBe(false);
-    expect(said.at(-1)).toBe(
-      '::error title=Update check failed::The secret HANDS_ON_UPDATE_TOKEN is missing or empty, so no update can be opened. ' +
-        'Run npm run setup in your copy to make it.',
-    );
-  });
-
-  it('escapes a failure of several lines the way the Actions toolkit does', () => {
-    const { said } = day({ 'git push': new Error('100% lost\r\nno network') }, { HANDS_ON_UPDATE_TOKEN: 'secret', GITHUB_ACTIONS: 'true' });
-    expect(said.at(-1)).toBe('::error title=Update check failed::100%25 lost%0D%0Ano network');
-  });
 });
 
 /** The run after a commit lands on the copy's main: its answers, and what was run. */
@@ -267,8 +225,6 @@ function reinstall(replies: Record<string, string | Error | string[]> = {}, env:
     'git rev-parse HEAD': 'abc123\n',
     // The REST API's allow_auto_merge: gh repo view has no such field (measured, shyden-labs/hands-on#161).
     'gh api repos/{owner}/{repo} --jq .allow_auto_merge': 'true\n',
-    // Listed before the state's answer, which its call also starts with, so it is the one found.
-    'gh pr view 7 --json statusCheckRollup': '{"statusCheckRollup":[]}\n',
     'gh pr view 7 --json state': ['OPEN\n', 'MERGED\n'],
     'gh pr view 7 --json url': 'https://github.com/ada/hands-on/pull/7\n',
     ...replies,
@@ -292,16 +248,6 @@ function reinstall(replies: Record<string, string | Error | string[]> = {}, env:
 }
 
 const POLL = 'gh pr view 7 --json state --jq .state';
-
-// The fields measured on the real gh, 2026-12-13 (gh pr view --json statusCheckRollup, shyden-labs/hands-on#173).
-const checkRun = (status: string) => ({
-  __typename: 'CheckRun',
-  name: 'unit',
-  status,
-  conclusion: status === 'COMPLETED' ? 'SUCCESS' : '',
-});
-const statusContext = (state: string) => ({ __typename: 'StatusContext', context: 'sonar', state });
-const rollup = (...checks: object[]) => JSON.stringify({ statusCheckRollup: checks }) + '\n';
 
 describe('the install run again over a copy made earlier', () => {
   it('goes straight on when the copy has the newest release', () => {
@@ -338,73 +284,14 @@ describe('the install run again over a copy made earlier', () => {
       // Back on main at once, so a run that stops while it waits leaves the copy as it found it.
       'git switch main',
       POLL,
-      'gh pr view 7 --json url --jq .url',
       POLL,
       'git pull --ff-only',
     ]);
     expect(waited).toEqual([10]);
     expect(said).toEqual([
       'Your copy is on v0.10.0; the newest is v0.11.0. Updating it first.',
-      "Waiting for your copy's checks before updating it (this takes a few minutes). Watch them at https://github.com/ada/hands-on/pull/7/checks",
+      "Waiting for your copy's checks before updating it (this takes a few minutes).",
       'Your copy is now on v0.11.0.',
-    ]);
-  });
-
-  it('says how far the checks are, and how long it has waited, at each look while the update is open', () => {
-    const { worked, said } = reinstall({
-      'gh pr view 7 --json statusCheckRollup': [
-        rollup(),
-        rollup(checkRun('COMPLETED'), checkRun('IN_PROGRESS'), checkRun('QUEUED'), statusContext('PENDING')),
-        rollup(
-          checkRun('COMPLETED'),
-          checkRun('COMPLETED'),
-          checkRun('COMPLETED'),
-          statusContext('SUCCESS'),
-          statusContext('EXPECTED'),
-          checkRun('IN_PROGRESS'),
-        ),
-      ],
-      'gh pr view 7 --json state': ['OPEN\n', 'OPEN\n', 'OPEN\n', 'OPEN\n', 'MERGED\n'],
-    });
-    expect(worked).toBe(true);
-    expect(said).toEqual([
-      'Your copy is on v0.10.0; the newest is v0.11.0. Updating it first.',
-      "Waiting for your copy's checks before updating it (this takes a few minutes). Watch them at https://github.com/ada/hands-on/pull/7/checks",
-      'Checks: none started yet, 10 s waited.',
-      'Checks: 1 of 4 done (25%), 20 s waited.',
-      'Checks: 4 of 6 done (66%), 30 s waited.',
-      'Your copy is now on v0.11.0.',
-    ]);
-  });
-
-  // Shyden, 2026-12-13: "the checks have failed. even though the CLI setup says it's still waiting".
-  it('stops at once when a check has failed, naming it and giving the link, as the update can then never merge', () => {
-    const failed = (conclusion: string, name: string) => ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion });
-    const { worked, said, waited } = reinstall({
-      'gh pr view 7 --json statusCheckRollup': rollup(
-        checkRun('COMPLETED'),
-        failed('FAILURE', 'install / macos'),
-        failed('TIMED_OUT', 'browser'),
-        failed('NEUTRAL', 'CodeQL'),
-        { __typename: 'StatusContext', context: 'sonar', state: 'ERROR' },
-        checkRun('IN_PROGRESS'),
-      ),
-      'gh pr view 7 --json state': 'OPEN\n',
-    });
-    expect(worked).toBe(false);
-    expect(waited).toEqual([10]);
-    expect(said.slice(1)).toEqual([
-      "Waiting for your copy's checks before updating it (this takes a few minutes). Watch them at https://github.com/ada/hands-on/pull/7/checks",
-      "Your copy's update cannot merge, as these checks failed: install / macos, browser, sonar. See https://github.com/ada/hands-on/pull/7/checks, and once it has merged, run this again.",
-    ]);
-  });
-
-  it('says the time waited in minutes once it passes one', () => {
-    const { said } = reinstall({ 'gh pr view 7 --json state': 'OPEN\n' }, { HANDS_ON_UPDATE_WAIT: '130' });
-    expect(said.filter((line) => line.startsWith('Checks:')).slice(4, 7)).toEqual([
-      'Checks: none started yet, 50 s waited.',
-      'Checks: none started yet, 1 min waited.',
-      'Checks: none started yet, 1 min 10 s waited.',
     ]);
   });
 

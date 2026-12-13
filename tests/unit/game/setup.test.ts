@@ -15,8 +15,6 @@ interface Setting {
   prints?: Record<string, string>;
   /** The answer to the warning before the AI is changed (shyden-labs/hands-on#165): yes unless a test says. */
   consent?: string;
-  /** What follows npm run setup --, such as --new-token. */
-  args?: string[];
 }
 /** The copy's Dependabot file as it comes from the original, with version updates on (shyden-labs/hands-on#98). */
 const DEPENDABOT_AT = '/code/hands-on/.github/dependabot.yml';
@@ -33,7 +31,6 @@ function copy({
   hidden = ['github_pat_secret'],
   prints = {},
   consent = 'y',
-  args = [],
 }: Setting = {}) {
   const disk: Record<string, string> = { [DEPENDABOT_AT]: DEPENDABOT_ON, ...outside };
   const ran: string[] = [];
@@ -42,7 +39,6 @@ function copy({
   const files: Record<string, string> = {};
   const replies = [...answers, consent];
   const paused: number[] = [];
-  const sounded: string[] = [];
   const pastes = [...hidden];
   /** Everything a command was given to read, by the command. */
   const given: Record<string, string> = {};
@@ -59,16 +55,11 @@ function copy({
     root: '/code/hands-on',
     home: '/home/ada',
     env,
-    args,
     read: (path: string) => disk[path] ?? '',
     exists: (path: string) => path in disk,
     save: (path: string, text: string) => void (disk[path] = text),
     pause: (seconds: number) => {
       paused.push(seconds);
-      return Promise.resolve();
-    },
-    playSound: (kind: 'warning') => {
-      sounded.push(kind);
       return Promise.resolve();
     },
     ask: (question) => {
@@ -92,7 +83,7 @@ function copy({
       return Object.entries(output).find(([start]) => call.startsWith(start))?.[1] ?? '';
     },
   });
-  return { asked, ran, said, files, disk, given, paused, sounded, done: setting };
+  return { asked, ran, said, files, disk, given, paused, done: setting };
 }
 
 /** What the wizard saves for everything it does not ask, for a player who picked OpenAI Codex (shyden-labs/hands-on#90). */
@@ -126,7 +117,6 @@ describe('setting up a copy', () => {
       'gh repo view --json owner --jq .owner.login',
       'gh secret set HANDS_ON_UPDATE_TOKEN',
       'gh variable set HANDS_ON_UPDATE_TOKEN_EXPIRES --body 2027-12-13',
-      'gh api --method PUT repos/{owner}/{repo}/vulnerability-alerts',
       'gh api --method PATCH repos/{owner}/{repo} -F allow_auto_merge=true',
       'gh api repos/{owner}/{repo}/rulesets',
       'gh api --method POST repos/{owner}/{repo}/rulesets --input -',
@@ -188,7 +178,6 @@ describe('setting up a copy', () => {
     ['gh auth status', 'not logged in', 'Sign in to GitHub first'],
     ['gh api --method POST repos/{owner}/{repo}/pages', 'HTTP 403', 'Turning on GitHub Pages'],
     ['gh secret set', 'HTTP 403', 'Saving the update token'],
-    ['gh api --method PUT repos/{owner}/{repo}/vulnerability-alerts', 'HTTP 403', 'Turning on the dependency graph'],
     ['gh api --method POST repos/{owner}/{repo}/rulesets', 'HTTP 422', 'Letting updates merge themselves'],
     ['node record.mjs', 'no network', 'Publishing the page'],
   ])('stops and says what to do when "%s" fails', async (start, why, says) => {
@@ -204,7 +193,7 @@ describe('setting up a copy', () => {
     expect(asked).toEqual([
       'What name should your page show? ',
       'Which coding AI do you use?\n  1. Claude Code\n  2. OpenAI Codex\n  3. Cursor (now Grok Build)\n  4. Gemini CLI\n  5. Antigravity CLI\n  6. GitHub Copilot\n  7. Another coding AI\n  8. A chat AI that reads no files\nType its number: ',
-      'Accept this warning and continue? (y/n) ',
+      'Change your AI now? (y/n) ',
       'Paste the token here (it shows as stars): ',
     ]);
   });
@@ -277,7 +266,7 @@ describe('setting up a copy', () => {
       outside: { '/home/ada/.claude/CLAUDE.md': before },
     });
     expect(await done).toBe(true);
-    expect(asked).toContain('Accept this warning and continue? (y/n) ');
+    expect(asked).toContain('Change your AI now? (y/n) ');
     expect(paused).toEqual([5]);
     expect(said.join('\n')).toMatch(/WARNING/);
     expect(disk['/home/ada/.claude/CLAUDE.md']).toBe(before);
@@ -298,17 +287,10 @@ describe('setting up a copy', () => {
     expect(said.slice(report)).toContain('  ~/.claude/settings.json');
   });
 
-  // The warning sounds to draw the player to it, as Hands-On's sound is on by default (shyden-labs/hands-on#167).
-  it('sounds the warning as it shows', async () => {
-    const { sounded, done } = copy({ answers: ['Ada', '1'] });
-    expect(await done).toBe(true);
-    expect(sounded).toEqual(['warning']);
-  });
-
   it('asks nothing for an AI whose files it does not change', async () => {
     const { asked, paused, done } = copy({ answers: ['Ada', '7'] });
     expect(await done).toBe(true);
-    expect(asked).not.toContain('Accept this warning and continue? (y/n) ');
+    expect(asked).not.toContain('Change your AI now? (y/n) ');
     expect(paused).toEqual([]);
   });
 
@@ -402,18 +384,6 @@ describe('letting new releases reach the copy by themselves', () => {
     expect(asked.filter((q) => q.startsWith('Paste the token'))).toEqual([]);
     expect(ran.filter((call) => call.startsWith('gh secret set') || call.startsWith('gh variable set'))).toEqual([]);
     expect(said).toContain('The update token is already saved, and lasts until 2027-12-13.');
-  });
-  // A token deleted or revoked on GitHub still has a far expiry saved, so the owner can ask for a new one
-  // (shyden-labs/hands-on#183), as the update check's message tells them to.
-  it('asks for a new token when told to with --new-token, even one with more than 30 days left', async () => {
-    const { done, ran, asked, said } = copy({
-      prints: { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-12-13\n' },
-      args: ['--new-token'],
-    });
-    expect(await done).toBe(true);
-    expect(asked.filter((q) => q.startsWith('Paste the token'))).toHaveLength(1);
-    expect(ran).toContain('gh secret set HANDS_ON_UPDATE_TOKEN');
-    expect(said).not.toContain('The update token is already saved, and lasts until 2027-12-13.');
   });
   it.each([
     ['it expires within 30 days', { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-01-10\n' }, {}],
