@@ -13,9 +13,6 @@ import { isOriginal, liveVersion } from './update.ts';
  * Runs a command in the copy and keeps what it prints, so the wizard shows only its own messages. When the command
  * fails, what it said is the reason given.
  */
-/** Long enough for the slowest command, npm ci; a call past it is stopped and named (shyden-labs/hands-on#175). */
-const LIMIT_MS = 10 * 60 * 1000;
-
 export function quietly(root: string): Wizard['run'] {
   return (command, args, input) => {
     try {
@@ -25,15 +22,9 @@ export function quietly(root: string): Wizard['run'] {
         encoding: 'utf8',
         input,
         stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-        timeout: LIMIT_MS,
       });
     } catch (error) {
-      const { stderr, code } = error as { stderr?: string; code?: string };
-      if (code === 'ETIMEDOUT') {
-        throw new Error(`\`${[command, ...args].join(' ')}\` did not finish within ${LIMIT_MS / 60_000} minutes, so it was stopped.`, {
-          cause: error,
-        });
-      }
+      const { stderr } = error as { stderr?: string };
       throw new Error(stderr?.trim() || (error as Error).message, { cause: error });
     }
   };
@@ -53,8 +44,6 @@ export interface Wizard {
   root: string;
   home: string;
   env: Record<string, string | undefined>;
-  /** What follows npm run setup --: --new-token replaces a saved update token (shyden-labs/hands-on#183). */
-  args: string[];
   /** Reads a file outside the copy by absolute path: empty when there is none. */
   read: (path: string) => string;
   /** Saves a file outside the copy by absolute path, making its folders. */
@@ -63,8 +52,6 @@ export interface Wizard {
   exists: (path: string) => boolean;
   /** Waits, throwing away whatever is typed meanwhile (shyden-labs/hands-on#165). */
   pause: (seconds: number) => Promise<void>;
-  /** Plays the warning's or the finish's sound (shyden-labs/hands-on#167). */
-  playSound: (kind: 'warning') => Promise<void>;
   /** Runs a command, giving it input to read when there is some, and throws what it said if it fails. */
   run: (command: string, args: string[], input?: string) => string;
 }
@@ -113,10 +100,10 @@ function savedTokenExpiry(run: Wizard['run']): Date | undefined {
   }
 }
 
-async function saveUpdateToken({ run, say, askHidden, now, args }: Wizard): Promise<void> {
+async function saveUpdateToken({ run, say, askHidden, now }: Wizard): Promise<void> {
   // Running the setup again keeps a token with more than 30 days left (shyden-labs/hands-on#96).
   const saved = savedTokenExpiry(run);
-  if (!args.includes('--new-token') && saved && saved.getTime() - now.getTime() > 30 * 24 * 60 * 60 * 1000) {
+  if (saved && saved.getTime() - now.getTime() > 30 * 24 * 60 * 60 * 1000) {
     say(`The update token is already saved, and lasts until ${saved.toISOString().slice(0, 10)}.`);
     return;
   }
@@ -368,8 +355,7 @@ export async function setUp(wizard: Wizard): Promise<boolean> {
     [
       'Telling your AI to use Hands-On every session',
       async () => {
-        // Sound is on in a new setup: the player turns it off later in npm run settings (shyden-labs/hands-on#167).
-        if (!agreed) agreed = await agreeToChange({ ...wizard, sound: () => wizard.playSound('warning') }, files);
+        if (!agreed) agreed = await agreeToChange(wizard, files);
         if (!agreed) {
           say(LEFT_AS_IT_WAS);
           return SKIPPED;
@@ -411,13 +397,6 @@ export async function setUp(wizard: Wizard): Promise<boolean> {
       },
     ],
     ['Saving the update token', () => saveUpdateToken(wizard)],
-    [
-      // Dependency review asks GitHub for the dependency diff, which a copy made from the template is refused while
-      // its Dependabot alerts are off. Turning them on also turns on the dependency graph (GitHub REST API, "Enable
-      // vulnerability alerts"; shyden-labs/hands-on#177). Asking again when they are on changes nothing.
-      'Turning on the dependency graph and Dependabot alerts',
-      () => run('gh', ['api', '--method', 'PUT', 'repos/{owner}/{repo}/vulnerability-alerts']),
-    ],
     [
       'Letting updates merge themselves',
       () => {
