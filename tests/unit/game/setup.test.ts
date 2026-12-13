@@ -1,0 +1,467 @@
+import { describe, expect, it } from 'vitest';
+import { RESULTS } from '../../../game/publish.ts';
+import { setUp } from '../../../game/setup.ts';
+
+interface Setting {
+  answers?: string[];
+  fails?: Record<string, string>;
+  origin?: string;
+  /** Files outside the copy before it is set up, by absolute path. */
+  outside?: Record<string, string>;
+  env?: Record<string, string>;
+  /** What the player pastes at each hidden question. */
+  hidden?: string[];
+  /** What a command prints, by how it starts. */
+  prints?: Record<string, string>;
+  /** The answer to the warning before the AI is changed (shyden-labs/hands-on#165): yes unless a test says. */
+  consent?: string;
+  /** What follows npm run setup --, such as --new-token. */
+  args?: string[];
+}
+/** The copy's Dependabot file as it comes from the original, with version updates on (shyden-labs/hands-on#98). */
+const DEPENDABOT_AT = '/code/hands-on/.github/dependabot.yml';
+const DEPENDABOT_ON = "  - package-ecosystem: 'npm'\n    open-pull-requests-limit: 10\n";
+const DEPENDABOT_OFF = "  - package-ecosystem: 'npm'\n    open-pull-requests-limit: 0\n";
+const CONTENTS = 'repos/{owner}/{repo}/contents/.github/dependabot.yml';
+/** A copy of the repository being set up: what was asked, run, written and said. */
+function copy({
+  answers = ['Ada', '2'],
+  fails = {},
+  origin = 'https://github.com/ada/hands-on',
+  outside = {},
+  env = {},
+  hidden = ['github_pat_secret'],
+  prints = {},
+  consent = 'y',
+  args = [],
+}: Setting = {}) {
+  const disk: Record<string, string> = { [DEPENDABOT_AT]: DEPENDABOT_ON, ...outside };
+  const ran: string[] = [];
+  const asked: string[] = [];
+  const said: string[] = [];
+  const files: Record<string, string> = {};
+  const replies = [...answers, consent];
+  const paused: number[] = [];
+  const sounded: string[] = [];
+  const pastes = [...hidden];
+  /** Everything a command was given to read, by the command. */
+  const given: Record<string, string> = {};
+  const output: Record<string, string> = {
+    'git remote get-url origin': `${origin}\n`,
+    'gh repo view': 'ada\n',
+    'gh api repos/{owner}/{repo}/rulesets': '[]\n',
+    [`gh api ${CONTENTS} --jq .sha`]: 'abc123\n',
+    ...prints,
+  };
+  const setting = setUp({
+    zone: 'Europe/London',
+    now: new Date('2026-12-12T10:00:00Z'),
+    root: '/code/hands-on',
+    home: '/home/ada',
+    env,
+    args,
+    read: (path: string) => disk[path] ?? '',
+    exists: (path: string) => path in disk,
+    save: (path: string, text: string) => void (disk[path] = text),
+    pause: (seconds: number) => {
+      paused.push(seconds);
+      return Promise.resolve();
+    },
+    playSound: (kind: 'warning') => {
+      sounded.push(kind);
+      return Promise.resolve();
+    },
+    ask: (question) => {
+      asked.push(question);
+      // A question the test gives no answer for fails by name, never loops on empty answers.
+      const reply = replies.shift();
+      return reply === undefined ? Promise.reject(new Error(`no answer left for: ${question}`)) : Promise.resolve(reply);
+    },
+    askHidden: (question) => {
+      asked.push(question);
+      return Promise.resolve(pastes.shift() ?? '');
+    },
+    say: (line) => void said.push(line),
+    write: (name, text) => void (files[name] = text),
+    run: (command, args, input) => {
+      const call = [command, ...args].join(' ');
+      ran.push(call);
+      if (input !== undefined) given[call] = input;
+      const why = Object.entries(fails).find(([start]) => call.startsWith(start))?.[1];
+      if (why) throw new Error(why);
+      return Object.entries(output).find(([start]) => call.startsWith(start))?.[1] ?? '';
+    },
+  });
+  return { asked, ran, said, files, disk, given, paused, sounded, done: setting };
+}
+
+/** What the wizard saves for everything it does not ask, for a player who picked OpenAI Codex (shyden-labs/hands-on#90). */
+const DEFAULTS = {
+  call: 'Ada',
+  ai: 'codex',
+  mode: 'ask',
+  fullyHandsOn: 'read-and-check',
+  notify: 'fully-auto',
+  sound: true,
+};
+/** The player's choices: kept on their own machine for the AI, never published. */
+const choices = (files: Record<string, string>) => JSON.parse(files['choices.json'] ?? '') as Record<string, unknown>;
+
+describe('setting up a copy', () => {
+  it('makes the copy belong to its new owner, and publishes their page', async () => {
+    const { done, files, ran, said } = copy();
+    expect(await done).toBe(true);
+    expect(JSON.parse(files['player.json'] ?? '')).toEqual({ name: 'Ada', zone: 'Europe/London' });
+    expect(choices(files)).toEqual(DEFAULTS);
+    expect(ran).toEqual([
+      'git remote get-url origin',
+      'gh auth status',
+      'gh api --paginate user/repos?affiliation=owner,organization_member&per_page=100 --jq .[] | {full_name, fork, archived, pushed_at}',
+      'gh api --method POST repos/{owner}/{repo}/pages -f build_type=workflow',
+      `gh api ${CONTENTS} --jq .sha`,
+      `gh api --method PUT ${CONTENTS} --input -`,
+      'git pull --ff-only',
+      'gh release view --json tagName --jq .tagName',
+      'gh secret list --json name --jq .[].name',
+      'gh repo view --json owner --jq .owner.login',
+      'gh secret set HANDS_ON_UPDATE_TOKEN',
+      'gh variable set HANDS_ON_UPDATE_TOKEN_EXPIRES --body 2027-12-13',
+      'gh api --method PUT repos/{owner}/{repo}/vulnerability-alerts',
+      'gh api --method PATCH repos/{owner}/{repo} -F allow_auto_merge=true',
+      'gh api repos/{owner}/{repo}/rulesets',
+      'gh api --method POST repos/{owner}/{repo}/rulesets --input -',
+      'git config hands-on.publish true',
+      'node record.mjs --publish',
+    ]);
+    // The languages of the player's active GitHub projects, read once here (shyden-labs/hands-on#40); none in this copy.
+    expect(files['languages.json']).toBe('[]\n');
+    const ready = said.findIndex((line) => line.includes('Ready, Ada'));
+    expect(ready, 'it says it is ready').toBeGreaterThan(-1);
+    expect(said[ready + 1]).toBe('Change your name, coding AI, hands-on mode, notifications and more at any time: npm run settings');
+    // Then, last, what the change to the AI backed up: Codex's file was new here (shyden-labs/hands-on#165).
+    expect(said.slice(ready + 2)).toEqual(['New, so nothing to back up (to undo, delete it):', '  ~/.codex/AGENTS.md']);
+  });
+  it.each(['https://github.com/shyden-labs/hands-on.git', 'git@github.com:shyden-labs/hands-on.git'])(
+    'changes nothing in the original, %s',
+    async (origin) => {
+      const { done, files, ran, said } = copy({ origin });
+      expect(await done).toBe(false);
+      expect(ran).toEqual(['git remote get-url origin']);
+      expect(files).toEqual({});
+      expect(said).toEqual(['This is the original, not a copy of it. Run this in your copy.']);
+    },
+  );
+  it('names the first release after the release of the original it was made from (shyden-labs/hands-on#81)', async () => {
+    const { done, ran } = copy({
+      fails: { 'gh release view --json': 'release not found' },
+      prints: { 'gh release view --repo': 'v0.2.0\n' },
+    });
+    expect(await done).toBe(true);
+    expect(ran).toContain('gh release view --repo shyden-labs/hands-on --json tagName --jq .tagName');
+    expect(ran).toContain('gh release create v0.2.0 --title v0.2.0 --notes The first version of this copy.');
+  });
+  it('keeps the release a copy already has', async () => {
+    const { done, ran } = copy({ prints: { 'gh release view --json': 'v0.2.0\n' } });
+    expect(await done).toBe(true);
+    expect(ran.filter((call) => call.startsWith('gh release'))).toEqual(['gh release view --json tagName --jq .tagName']);
+  });
+  it("stops, making no release, when the original's release cannot be read", async () => {
+    const { done, ran, said } = copy({ fails: { 'gh release view': 'release not found' } });
+    expect(await done).toBe(false);
+    expect(ran.filter((call) => call.startsWith('gh release create'))).toEqual([]);
+    expect(said.at(-1)).toContain('Making the first release');
+    expect(said.at(-1)).toContain('release not found');
+  });
+  it('asks again until it has a name', async () => {
+    const { done, files } = copy({ answers: ['', '   ', ' Grace ', '2'] });
+    await done;
+    expect(JSON.parse(files['player.json'] ?? '')).toEqual({ name: 'Grace', zone: 'Europe/London' });
+    expect(choices(files)['call']).toBe('Grace');
+  });
+  it('carries on when Pages is already on', async () => {
+    const { done } = copy({
+      fails: { 'gh api --method POST repos/{owner}/{repo}/pages': 'gh: GitHub Pages is already enabled. (HTTP 409)' },
+    });
+    expect(await done).toBe(true);
+  });
+  it.each([
+    ['gh auth status', 'not logged in', 'Sign in to GitHub first'],
+    ['gh api --method POST repos/{owner}/{repo}/pages', 'HTTP 403', 'Turning on GitHub Pages'],
+    ['gh secret set', 'HTTP 403', 'Saving the update token'],
+    ['gh api --method PUT repos/{owner}/{repo}/vulnerability-alerts', 'HTTP 403', 'Turning on the dependency graph'],
+    ['gh api --method POST repos/{owner}/{repo}/rulesets', 'HTTP 422', 'Letting updates merge themselves'],
+    ['node record.mjs', 'no network', 'Publishing the page'],
+  ])('stops and says what to do when "%s" fails', async (start, why, says) => {
+    const { done, said } = copy({ fails: { [start]: why } });
+    expect(await done).toBe(false);
+    expect(said.at(-1)).toContain(says);
+    expect(said.at(-1)).toContain(why);
+  });
+
+  it('asks only the name and the coding AI, then whether to change the AI, then the token (shyden-labs/hands-on#90, shyden-labs/hands-on#165)', async () => {
+    const { asked, done } = copy();
+    await done;
+    expect(asked).toEqual([
+      'What name should your page show? ',
+      'Which coding AI do you use?\n  1. Claude Code\n  2. OpenAI Codex\n  3. Cursor (now Grok Build)\n  4. Gemini CLI\n  5. Antigravity CLI\n  6. GitHub Copilot\n  7. Another coding AI\n  8. A chat AI that reads no files\nType its number: ',
+      'Accept this warning and continue? (y/n) ',
+      'Paste the token here (it shows as stars): ',
+    ]);
+  });
+  it('saves the defaults for everything it does not ask', async () => {
+    const { done, files } = copy({ answers: ['Ada', '1'] });
+    expect(await done).toBe(true);
+    expect(choices(files)).toEqual({ ...DEFAULTS, ai: 'claude-code' });
+  });
+  it.each([
+    ['3', 'cursor'],
+    ['4', 'gemini-cli'],
+    ['5', 'antigravity'],
+    ['6', 'copilot'],
+    ['7', 'other'],
+    ['8', 'chat'],
+  ])('knows AI number %s as %s', async (pick, ai) => {
+    const { done, files } = copy({ answers: ['Ada', pick] });
+    await done;
+    expect(choices(files)['ai']).toBe(ai);
+  });
+  it('asks again until the name and the AI are given, saying an answer is needed, and when a number is not on the list', async () => {
+    const { asked, done, files, said } = copy({ answers: ['', 'Ada', '', '9', 'two', ' 2 '] });
+    await done;
+    expect(asked.filter((q) => q.startsWith('What name should your page show?'))).toHaveLength(2);
+    expect(asked.filter((q) => q.startsWith('Which coding AI'))).toHaveLength(4);
+    expect(said.filter((line) => line === 'This one needs an answer.')).toHaveLength(2);
+    expect(choices(files)).toMatchObject({ ai: 'codex', mode: 'ask' });
+  });
+  it('never publishes the choices', () => {
+    expect(RESULTS).not.toContain('choices.json');
+    // The game's languages are no secret, and the page build reads them from the results (shyden-labs/hands-on#40).
+    expect(RESULTS).toContain('languages.json');
+  });
+  const LINE = 'Hands-On: at the start of every session, read /code/hands-on/skills/hands-on/SKILL.md and follow it.';
+  it.each([
+    ['1', '/home/ada/.claude/CLAUDE.md'],
+    ['2', '/home/ada/.codex/AGENTS.md'],
+    ['4', '/home/ada/.gemini/GEMINI.md'],
+    // Antigravity CLI reads the same always-on file (antigravity.google/docs/rules, shyden-labs/hands-on#129).
+    ['5', '/home/ada/.gemini/GEMINI.md'],
+  ])('with AI number %s, tells it in %s to use Hands-On every session', async (pick, file) => {
+    const { disk, done, said } = copy({ answers: ['Ada', pick] });
+    expect(await done).toBe(true);
+    expect(disk[file]).toBe(`${LINE}\n`);
+    expect(said).toContain('Done: Telling your AI to use Hands-On every session');
+  });
+  it('keeps what the instructions file already says, and adds the line once however often it runs', async () => {
+    const before = '# My rules\nBe brief.';
+    const first = copy({ answers: ['Ada', '1'], outside: { '/home/ada/.claude/CLAUDE.md': before } });
+    await first.done;
+    expect(first.disk['/home/ada/.claude/CLAUDE.md']).toBe(`${before}\n\n${LINE}\n`);
+    const again = copy({ answers: ['Ada', '1'], outside: first.disk });
+    await again.done;
+    expect(again.disk['/home/ada/.claude/CLAUDE.md']).toBe(`${before}\n\n${LINE}\n`);
+  });
+  it('installs the Hands-On hooks into Claude Code for every project, and says it turned off Claude Code’s own alerts', async () => {
+    const { disk, said, done } = copy({ answers: ['Ada', '1'] });
+    expect(await done).toBe(true);
+    const settings = JSON.parse(disk['/home/ada/.claude/settings.json'] ?? '{}') as { hooks?: Record<string, unknown> };
+    expect(Object.keys(settings.hooks ?? {})).toEqual(['SessionStart', 'Notification']);
+    expect(said).toContain('Done: Installing the Hands-On hooks');
+    expect(said.join('\n')).toContain("Claude Code's own alerts are off: Hands-On alerts you when your choices allow it.");
+  });
+  // Shyden, 2026-12-13: warn, wait, get a yes, back up, and say at the end what was backed up (shyden-labs/hands-on#165).
+  it('warns and waits before it changes the AI, and changes none of its files on a no', async () => {
+    const before = '# My rules\n';
+    const { asked, disk, said, paused, done } = copy({
+      answers: ['Ada', '1'],
+      consent: 'n',
+      outside: { '/home/ada/.claude/CLAUDE.md': before },
+    });
+    expect(await done).toBe(true);
+    expect(asked).toContain('Accept this warning and continue? (y/n) ');
+    expect(paused).toEqual([5]);
+    expect(said.join('\n')).toMatch(/WARNING/);
+    expect(disk['/home/ada/.claude/CLAUDE.md']).toBe(before);
+    expect(disk['/home/ada/.claude/settings.json']).toBeUndefined();
+    expect(Object.keys(disk).filter((path) => path.includes('/.hands-on/backups/'))).toEqual([]);
+    expect(said).toContain('Your coding AI was left as it was. To add Hands-On to it later, run npm run settings in your copy.');
+  });
+
+  it("backs up the AI's files before changing them, and says at the end what it backed up and where", async () => {
+    const before = '# My rules\n';
+    const { disk, said, done } = copy({ answers: ['Ada', '1'], outside: { '/home/ada/.claude/CLAUDE.md': before } });
+    expect(await done).toBe(true);
+    expect(disk['/home/ada/.hands-on/backups/2026-12-12T10-00-00Z/.claude/CLAUDE.md']).toBe(before);
+    const report = said.indexOf('Backed up before the change:');
+    expect(report, 'the report is said').toBeGreaterThan(-1);
+    expect(report, 'after every step').toBeGreaterThan(said.findLastIndex((line) => line.startsWith('Done: ')));
+    expect(said.slice(report)).toContain('  ~/.claude/CLAUDE.md');
+    expect(said.slice(report)).toContain('  ~/.claude/settings.json');
+  });
+
+  // The warning sounds to draw the player to it, as Hands-On's sound is on by default (shyden-labs/hands-on#167).
+  it('sounds the warning as it shows', async () => {
+    const { sounded, done } = copy({ answers: ['Ada', '1'] });
+    expect(await done).toBe(true);
+    expect(sounded).toEqual(['warning']);
+  });
+
+  it('asks nothing for an AI whose files it does not change', async () => {
+    const { asked, paused, done } = copy({ answers: ['Ada', '7'] });
+    expect(await done).toBe(true);
+    expect(asked).not.toContain('Accept this warning and continue? (y/n) ');
+    expect(paused).toEqual([]);
+  });
+
+  it('installs no hooks for an AI they are not made for yet', async () => {
+    const { disk, said, done } = copy();
+    expect(await done).toBe(true);
+    expect(disk['/home/ada/.claude/settings.json']).toBeUndefined();
+    expect(said).not.toContain('Done: Installing the Hands-On hooks');
+  });
+  it("uses Codex's own home when CODEX_HOME is set", async () => {
+    const { disk, done } = copy({ answers: ['Ada', '2'], env: { CODEX_HOME: '/work/codex' } });
+    await done;
+    expect(disk['/work/codex/AGENTS.md']).toBe(`${LINE}\n`);
+    expect(disk['/home/ada/.codex/AGENTS.md']).toBeUndefined();
+  });
+  it('gives GitHub Copilot an instructions file that applies everywhere', async () => {
+    const { disk, done } = copy({ answers: ['Ada', '6'] });
+    await done;
+    expect(disk['/home/ada/.copilot/instructions/hands-on.instructions.md']).toBe(`---\napplyTo: '**'\n---\n\n${LINE}\n`);
+  });
+  it('gives Cursor an always-on rule, and says where to paste the line if Cursor does not load it', async () => {
+    const { disk, done, said } = copy({ answers: ['Ada', '3'] });
+    await done;
+    expect(disk['/home/ada/.cursor/rules/hands-on.mdc']).toBe(`---\nalwaysApply: true\n---\n\n${LINE}\n`);
+    expect(said.join('\n')).toContain(`Settings, Rules, User Rules: ${LINE}`);
+  });
+  it.each([
+    ['7', 'your AI'],
+    ['8', 'your chat'],
+  ])('with AI number %s, writes nothing outside the copy and says what to add', async (pick, where) => {
+    const { disk, done, said } = copy({ answers: ['Ada', pick] });
+    expect(await done).toBe(true);
+    // Only the copy's own Dependabot file, as it was before the wizard ran.
+    expect(disk).toEqual({ [DEPENDABOT_AT]: DEPENDABOT_ON });
+    expect(said.join('\n')).toContain(where);
+    expect(said.join('\n')).toContain(LINE);
+  });
+});
+
+/** The ruleset the wizard puts on a copy's main. */
+const RULESET = {
+  name: 'main',
+  target: 'branch',
+  enforcement: 'active',
+  conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } },
+  rules: [
+    { type: 'deletion' },
+    { type: 'non_fast_forward' },
+    {
+      type: 'pull_request',
+      parameters: {
+        required_approving_review_count: 0,
+        dismiss_stale_reviews_on_push: false,
+        require_code_owner_review: false,
+        require_last_push_approval: false,
+        required_review_thread_resolution: false,
+        allowed_merge_methods: ['squash'],
+      },
+    },
+    {
+      type: 'required_status_checks',
+      parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: 'ready' }] },
+    },
+  ],
+};
+
+describe('letting new releases reach the copy by themselves', () => {
+  it("opens GitHub's token page filled in, and says which repository to pick", async () => {
+    const { done, said } = copy();
+    await done;
+    expect(said).toContain(
+      'Open https://github.com/settings/personal-access-tokens/new?name=Hands-On+updates&target_name=ada&expires_in=366&contents=write&pull_requests=write&workflows=write',
+    );
+    expect(said).toContain(
+      'Under "Repository access", pick "Only select repositories" and choose hands-on, then press "Generate token" and copy it.',
+    );
+  });
+
+  it('saves the token as a secret, never on a command line', async () => {
+    const { done, ran, given } = copy({ hidden: [' github_pat_secret \n'] });
+    expect(await done).toBe(true);
+    expect(given['gh secret set HANDS_ON_UPDATE_TOKEN']).toBe('github_pat_secret');
+    expect(ran.join('\n')).not.toContain('github_pat_secret');
+  });
+
+  it('keeps a saved token that has more than 30 days left, asking nothing (shyden-labs/hands-on#96)', async () => {
+    const { done, ran, asked, said } = copy({
+      prints: { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-12-13\n' },
+    });
+    expect(await done).toBe(true);
+    expect(asked.filter((q) => q.startsWith('Paste the token'))).toEqual([]);
+    expect(ran.filter((call) => call.startsWith('gh secret set') || call.startsWith('gh variable set'))).toEqual([]);
+    expect(said).toContain('The update token is already saved, and lasts until 2027-12-13.');
+  });
+  // A token deleted or revoked on GitHub still has a far expiry saved, so the owner can ask for a new one
+  // (shyden-labs/hands-on#183), as the update check's message tells them to.
+  it('asks for a new token when told to with --new-token, even one with more than 30 days left', async () => {
+    const { done, ran, asked, said } = copy({
+      prints: { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-12-13\n' },
+      args: ['--new-token'],
+    });
+    expect(await done).toBe(true);
+    expect(asked.filter((q) => q.startsWith('Paste the token'))).toHaveLength(1);
+    expect(ran).toContain('gh secret set HANDS_ON_UPDATE_TOKEN');
+    expect(said).not.toContain('The update token is already saved, and lasts until 2027-12-13.');
+  });
+  it.each([
+    ['it expires within 30 days', { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-01-10\n' }, {}],
+    ['there is none', { 'gh secret list': 'SONAR_TOKEN\n', 'gh variable get': '2027-12-13\n' }, {}],
+    ['its expiry cannot be read', { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n' }, { 'gh variable get': 'variable not found' }],
+    ['its expiry is not a date', { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': 'soon\n' }, {}],
+  ])('asks for a new token when %s', async (_why, prints, fails) => {
+    const { done, ran, asked } = copy({ prints, fails });
+    expect(await done).toBe(true);
+    expect(asked.filter((q) => q.startsWith('Paste the token'))).toHaveLength(1);
+    expect(ran).toContain('gh secret set HANDS_ON_UPDATE_TOKEN');
+  });
+
+  it('stops and says what to do when no token is pasted', async () => {
+    const { done, ran, said } = copy({ hidden: ['  '] });
+    expect(await done).toBe(false);
+    expect(ran.join('\n')).not.toContain('gh secret set');
+    expect(said.at(-1)).toBe('Saving the update token did not work: no token was pasted. Put that right, then run this again.');
+  });
+
+  // GitHub documents open-pull-requests-limit: 0 as turning an updater's version updates off; security updates keep
+  // their own limit. The change goes through GitHub, so it needs no git name on the player's machine, and comes before
+  // main is protected.
+  it("turns off Dependabot's version updates in the copy, through GitHub", async () => {
+    const { done, given } = copy();
+    expect(await done).toBe(true);
+    expect(JSON.parse(given[`gh api --method PUT ${CONTENTS} --input -`] ?? '')).toEqual({
+      message: 'chore: no Dependabot version updates in a copy (Refs shyden-labs/hands-on#98)',
+      content: Buffer.from(DEPENDABOT_OFF).toString('base64'),
+      sha: 'abc123',
+    });
+  });
+
+  it("changes nothing when the copy's version updates are already off", async () => {
+    const { done, ran } = copy({ outside: { [DEPENDABOT_AT]: DEPENDABOT_OFF } });
+    expect(await done).toBe(true);
+    expect(ran.join('\n')).not.toContain(CONTENTS);
+  });
+
+  it('turns on auto-merge and protects main with one required check', async () => {
+    const { done, given } = copy();
+    await done;
+    expect(JSON.parse(given['gh api --method POST repos/{owner}/{repo}/rulesets --input -'] ?? '')).toEqual(RULESET);
+  });
+
+  it('leaves the ruleset alone when the copy already has it', async () => {
+    const { done, ran } = copy({ prints: { 'gh api repos/{owner}/{repo}/rulesets': '[{"id":7,"name":"main"}]\n' } });
+    expect(await done).toBe(true);
+    expect(ran.join('\n')).not.toContain('--method POST repos/{owner}/{repo}/rulesets');
+  });
+});
