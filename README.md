@@ -43,7 +43,8 @@ Results, the profile picture and the built page are the player's own, so they ar
 ## Making it yours
 
 **One command does it all**, on Windows, Mac or Linux: [step-by-step instructions](docs/install.md), written for
-someone who has never used a terminal.
+someone who has never used a terminal. Once it is installed, the [user guide](docs/using.md) says how updates work,
+how to turn them off and on, and how to change the settings.
 
 - Windows PowerShell: `irm https://github.com/shyden-labs/hands-on/releases/latest/download/install.ps1 | iex`
 - Windows Command Prompt:
@@ -80,8 +81,9 @@ New versions arrive by themselves: once a day the copy looks for a newer approve
 for it, which merges itself once the copy's checks pass. The setup makes the token that needs (one repository;
 Contents, Pull requests and Workflows) and the rule on `main` that waits for the one `ready` check.
 
-To move the copy to the newest version by hand, run `npm run update`. It keeps the results, picture and settings, and
-replaces any other change made to the code; git keeps what was there before.
+To move the copy to the newest version by hand, run `npm run update`. Like the daily update, it opens a pull request
+that merges once the copy's checks pass, waits for it, then reinstalls. It keeps the results, picture and settings;
+it stops first if the code has changes not yet committed, so none are lost.
 
 The game's languages are the ones used in the player's active GitHub projects (pushed to in the last 90 days, not
 forks or archived). The setup reads them once; after starting in a new language, run `npm run languages` in a

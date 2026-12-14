@@ -92,6 +92,28 @@ function misses(): Entry[] {
   return log;
 }
 
+/**
+ * How the player plays (shyden-labs/hands-on#41): 26 days each busier than the last (a personal best broken on each
+ * after the first), then 500 runs of 10 right in a row, each ended by a miss (the top combo reached 500 times), then
+ * one day in 30 projects.
+ */
+function playStyle(): Entry[] {
+  const log: Entry[] = [];
+  for (let d = 0; d < 26; d++) for (let i = 0; i <= d; i++) log.push(code({ at: `${date(d)}T10:${String(i).padStart(2, '0')}` }));
+  for (let run = 0; run < 500; run++) {
+    const at = `${date(30 + Math.floor(run / 20))}T${String(run % 20).padStart(2, '0')}:`;
+    for (let i = 0; i < 10; i++) log.push(code({ at: `${at}${String(i).padStart(2, '0')}` }));
+    log.push(code({ at: `${at}30`, ok: false }));
+  }
+  // A day in 30 projects: the top of projects in one day and in one week (shyden-labs/hands-on#40).
+  for (let p = 0; p < 30; p++) log.push(code({ at: `${date(60)}T10:${String(p).padStart(2, '0')}`, project: `busy${p}` }));
+  // A day of 50 switches between two projects, then 500 days in two projects each (shyden-labs/hands-on#55).
+  for (let i = 0; i <= 50; i++)
+    log.push(code({ at: `${date(61)}T${String(Math.floor(i / 6)).padStart(2, '0')}:${String(i % 6)}0`, project: `sw${i % 2}` }));
+  for (let d = 62; d < 562; d++) for (const project of ['left', 'right']) log.push(code({ at: `${date(d)}T10:00`, project }));
+  return log;
+}
+
 type Share = (medal: Medal) => boolean;
 const tallies =
   (...names: (keyof Tally)[]): Share =>
@@ -140,6 +162,7 @@ export const HISTORIES: Record<string, { build: () => Entry[]; share: Share }> =
         'clock',
         'hours',
         'keptMine',
+        'solid',
         'projects',
         'times',
       ),
@@ -158,6 +181,7 @@ export const HISTORIES: Record<string, { build: () => Entry[]; share: Share }> =
         'doubles',
         'flawless',
         'fullMonths',
+        'keptGoing',
         'longestBreak',
         'monthRun',
         'noFreeze',
@@ -173,6 +197,10 @@ export const HISTORIES: Record<string, { build: () => Entry[]; share: Share }> =
   volume: {
     build: volume,
     share: either(tallies('wins', 'blanks', 'keptClaude', 'language', 'lines', 'topic'), ids('hidden-23', 'hidden-24', 'mastery-reclaim')),
+  },
+  playStyle: {
+    build: playStyle,
+    share: tallies('topCombos', 'bests', 'projDay', 'projWeek', 'multiDays', 'switches'),
   },
   misses: {
     build: misses,
