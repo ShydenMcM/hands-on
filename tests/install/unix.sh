@@ -109,6 +109,34 @@ if as_friend "HANDS_ON_NODE_DIST='file://$tmp/mirror' HANDS_ON_STOP_AT=sign-in s
 fi
 grep -q 'did not match' "$tmp/bad.txt" || fail "the wrong checksum was not named: $(cat "$tmp/bad.txt")"
 as_friend "test ! -e '$home/.hands-on/node/bin/node'" || fail 'the bad download was left installed'
+# A checksum that does not match is never tried again (shyden-labs/hands-on#205).
+if grep -q 'trying again' "$tmp/bad.txt"; then fail "a download with the wrong checksum was tried again: $(cat "$tmp/bad.txt")"; fi
+# A download that fails for a moment is tried again, a pause apart, naming each failure (shyden-labs/hands-on#205): a
+# stand-in curl refuses the first two fetches of the checksum list, then the real one answers.
+flaky="$tmp/flaky"
+mkdir -p "$flaky"
+cat >"$flaky/curl" <<STANDIN
+#!/bin/sh
+case "\$*" in
+  *SHASUMS256.txt*)
+    count="\$(cat $flaky/count 2>/dev/null || echo 0)"
+    if [ "\$count" -lt 2 ]; then
+      echo \$((count + 1)) >$flaky/count
+      echo 'curl: (56) stand-in: the connection was reset' >&2
+      exit 56
+    fi ;;
+esac
+exec $(command -v curl) "\$@"
+STANDIN
+chmod 0777 "$flaky"
+chmod 0755 "$flaky/curl"
+if as_friend "PATH='$flaky':\"\$PATH\"; export PATH; HANDS_ON_NODE_DIST='file://$tmp/mirror' HANDS_ON_STOP_AT=sign-in sh '$tmp/install.sh'" >"$tmp/flaky.txt" 2>&1; then
+  fail "the flaky download run carried on past a bad checksum: $(cat "$tmp/flaky.txt")"
+fi
+for want in 'trying again in 5 s' 'trying again in 15 s' 'did not match'; do
+  grep -qF -- "$want" "$tmp/flaky.txt" || fail "a download that failed for a moment did not show $want: $(cat "$tmp/flaky.txt")"
+done
+rm -r "$flaky"
 
 # A folder called hands-on that is not a copy is never written into.
 as_friend "mkdir -p '$home/hands-on' && touch '$home/hands-on/mine.txt'"
@@ -150,6 +178,43 @@ as_friend "$terminal 'npm --version && gh --version && git --version'" || fail '
 # Run again: everything already there is kept, and it still ends well.
 as_friend "HANDS_ON_STOP_AT=sign-in sh '$tmp/install.sh'" >"$tmp/again.txt" 2>&1 || fail "the second run failed: $(cat "$tmp/again.txt")"
 grep -q 'already' "$tmp/again.txt" || fail "the second run did the work again: $(cat "$tmp/again.txt")"
+
+# A tool that never answers stops the install at its stated limit, naming the call, the limit and what was still
+# running, and nothing it started is left running (shyden-labs/hands-on#198, as install.ps1 does for #196). The
+# stand-in is a real program that only waits, first on the install's PATH, where the installed gh is.
+hung="$home/.hands-on/gh/bin/git"
+printf '#!/bin/sh\nsleep 6000\n' >"$hung"
+chmod 0755 "$hung"
+[ "$user" = root ] || chown "$user" "$hung"
+# Whether a program that only waits is still running: Linux's /proc, or ps on a Mac.
+waiting() {
+  if [ -d /proc/1 ]; then
+    cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' ' ' | grep -q 'sleep 6[0]00'
+  else
+    pgrep -f 'sleep 6000' >/dev/null
+  fi
+}
+began="$(date +%s)"
+# This check's own ceiling is 180 s: a run still going then fails here, naming it, not at the job's time limit.
+as_friend "HANDS_ON_STOP_AT=sign-in sh '$tmp/install.sh'" >"$tmp/hung.txt" 2>&1 &
+run=$!
+while kill -0 "$run" 2>/dev/null; do
+  [ $(($(date +%s) - began)) -lt 180 ] || fail "the install was still running 180 s after a git that never answers: $(cat "$tmp/hung.txt")"
+  sleep 2
+done
+if wait "$run"; then
+  rm "$hung"
+  fail "the install carried on past a git that never answers: $(cat "$tmp/hung.txt")"
+fi
+took=$(($(date +%s) - began))
+left=no
+waiting && left=yes
+rm "$hung"
+grep -q 'git --version did not finish within 60 s, so it was stopped.' "$tmp/hung.txt" ||
+  fail "the call and its limit were not named: $(cat "$tmp/hung.txt")"
+grep -q 'Still running: ' "$tmp/hung.txt" || fail "what was still running was not named: $(cat "$tmp/hung.txt")"
+[ "$took" -le 120 ] || fail "the stop took $took s, not about 60 s"
+[ "$left" = no ] || fail 'the git that never answers was left running'
 # Already signed in (the checks pass the job's token, as no one can type a code here), git then uses gh's sign-in for
 # GitHub (shyden-labs/hands-on#86): on a Mac whose git already had a credential helper, the install left git without it,
 # and the setup stopped at git's own password prompt.
@@ -178,6 +243,9 @@ case "\$1 \$2" in
     if [ -e $tmp/no-pages ]; then exit 1; fi
     echo https://friend.github.io/hands-on/
     exit 0 ;;
+  # The copy's own address, opened at the finish (shyden-labs/hands-on#168); the exact line, measured on the real gh.
+  'repo view')
+    if [ "\$*" = 'repo view --json url --jq .url' ]; then echo https://github.com/friend/hands-on; exit 0; fi ;;
   'auth login')
     # What gh reads: the terminal makes it wait for Enter; nothing (no input) makes it look for the approval at once.
     if read -r typed; then input="typed \$typed"; else input=none; fi
@@ -225,20 +293,70 @@ git init -q "$copy"
 cp -R "${SRC:-/src}/game" "${SRC:-/src}/start.mjs" "$copy/"
 printf '{"ai":"claude-code"}\n' >"$copy/choices.json"
 [ "$user" = root ] || chown -R "$user" "$copy"
-as_friend "HANDS_ON_ONLY=finish sh '$tmp/install.sh'" >"$tmp/finish.txt" 2>&1 || fail "the ending failed: $(cat "$tmp/finish.txt")"
-for want in '+=====' "YOU'RE ALL SET!" 'Keep working on your own projects as normal' '       claude' \
-  '       https://friend.github.io/hands-on/' "you're on your way!" 'https://github.com/shyden-labs/hands-on/issues/new?template=bug.yml'; do
+# The fireworks finish (shyden-labs/hands-on#168; Shyden, 2026-12-13, design 4): stars above and below YOU'RE ALL SET!
+# in bold white on green, the level-up fanfare (the terminal bell where no player is found), then the copy's repository
+# opened at once and its page once it answers. A stand-in curl answers for the page, as GitHub does once it is published.
+real_curl="$(command -v curl)"
+# With $tmp/unpublished it answers as GitHub does before then (shyden-labs/hands-on#189).
+printf '#!/bin/sh\ncase "$*" in *friend.github.io*) if [ -e %s/unpublished ]; then exit 22; fi; exit 0 ;; esac\nexec %s "$@"\n' "$tmp" "$real_curl" >"$bin/curl"
+chmod 0755 "$bin/curl"
+# A colour terminal, as a player's is: CI's own says TERM=dumb, where the finish rightly shows no colour.
+as_friend "TERM=xterm-256color HANDS_ON_ONLY=finish sh '$tmp/install.sh'" >"$tmp/finish.txt" 2>&1 || fail "the ending failed: $(cat "$tmp/finish.txt")"
+for want in '*   .    +    *    .   *    +   .    *   .   +    *' "YOU'RE ALL SET!" 'Hands-On is ready.' \
+  'Keep working on your own projects as normal' '       claude' '       https://friend.github.io/hands-on/' \
+  'Opening your repository and your page in your browser.' \
+  'https://github.com/shyden-labs/hands-on/issues/new?template=bug.yml' \
+  'Updates come by themselves once a day (on by default).' 'In your hands-on folder, run:' \
+  '       gh workflow run follow-releases       (update now)' \
+  '       gh workflow disable follow-releases   (turn updates off)' \
+  '       gh workflow enable follow-releases    (turn them on again)' \
+  'Or use the Actions tab of your hands-on repository on GitHub.' \
+  'https://github.com/shyden-labs/hands-on/blob/main/docs/using.md'; do
   grep -qF -- "$want" "$tmp/finish.txt" || fail "the ending does not show $want: $(cat "$tmp/finish.txt")"
 done
-ending="$(sed -n '/+=====/,$p' "$tmp/finish.txt")"
+# The success screen comes last (shyden-labs/hands-on#189; Shyden, 2026-12-13): the page published and opened first;
+# after the fireworks only carry on as normal and the command that starts the AI, then the pre-release line and bug link.
+opened_at="$(grep -nF 'Opening your repository and your page in your browser.' "$tmp/finish.txt" | head -n 1 | cut -d: -f1)"
+banner_at="$(grep -nF "YOU'RE ALL SET!" "$tmp/finish.txt" | head -n 1 | cut -d: -f1)"
+[ "${opened_at:-0}" -gt 0 ] && [ "${opened_at:-0}" -lt "${banner_at:-0}" ] ||
+  fail "the page was not opened before the success screen: $(cat "$tmp/finish.txt")"
+after="$(sed -n "$((${banner_at:-0} + 1)),\$p" "$tmp/finish.txt")"
+for gone in 'friend.github.io' 'Opening your' 'Your repository on GitHub' 'Updates come' 'gh workflow' 'docs/using.md'; do
+  case "$after" in *"$gone"*) fail "after the success screen it still shows $gone: $after" ;; esac
+done
+for want in 'Keep working on your own projects as normal' '       claude' 'issues/new?template=bug.yml'; do
+  case "$after" in *"$want"*) ;; *) fail "after the success screen it does not show $want: $after" ;; esac
+done
+case "$after" in *'       claude'*'issues/new?template=bug.yml'*) ;; *) fail "the bug link does not come last: $after" ;; esac
+# A page GitHub has not published within the wait: no success screen; it says so, gives the address and what to do, and
+# ends in failure (shyden-labs/hands-on#189).
+: >"$tmp/unpublished"
+if as_friend "HANDS_ON_PAGE_WAIT=0 HANDS_ON_ONLY=finish sh '$tmp/install.sh'" >"$tmp/unpublished.txt" 2>&1; then
+  fail "a page not yet published ended in success: $(cat "$tmp/unpublished.txt")"
+fi
+rm "$tmp/unpublished"
+if grep -qF "YOU'RE ALL SET!" "$tmp/unpublished.txt"; then fail "a page not yet published showed the success screen: $(cat "$tmp/unpublished.txt")"; fi
+for want in 'not published yet' 'https://friend.github.io/hands-on/' 'Settings, Pages'; do
+  grep -qF -- "$want" "$tmp/unpublished.txt" || fail "a page not yet published did not show $want: $(cat "$tmp/unpublished.txt")"
+done
+grep -q "$(printf '\033')\\[1;97;42m" "$tmp/finish.txt" || fail "the ending is not in bold white on green: $(cat "$tmp/finish.txt")"
+grep -q "$(printf '\007')" "$tmp/finish.txt" || fail 'the ending made no sound: the bell, where no player is found'
+grep -qF 'https://github.com/friend/hands-on' "$tmp/opened.log" || fail "the repository was not opened: $(cat "$tmp/opened.log")"
+grep -qF 'https://friend.github.io/hands-on/' "$tmp/opened.log" || fail "the page was not opened: $(cat "$tmp/opened.log")"
+# Widths are counted without the colour codes, which take no room on the screen.
+ending="$(sed -n '/\*   \.    +/,$p' "$tmp/finish.txt" | sed "s/$(printf '\033')\[[0-9;]*m//g" | tr -d "$(printf '\007')")"
 [ -z "$(printf '%s\n' "$ending" | awk 'length > 80')" ] || fail "a line of the ending is wider than 80 columns: $ending"
-[ "$(printf '%s\n' "$ending" | grep -c '^$')" -ge 6 ] || fail "the ending's blocks are not spaced apart: $ending"
+# Each block after the fireworks is set apart by a blank line: carry on, the start command, the pre-release line.
+for block in 'Keep working on your own projects as normal' 'To start, open a new terminal window' '---------'; do
+  printf '%s\n' "$ending" | awk -v want="$block" 'index($0, want) { found = 1; spaced = (previous == ""); exit } { previous = $0 } END { exit !(found && spaced) }' ||
+    fail "the block $block is not set apart by a blank line: $ending"
+done
 # A page whose address cannot be read is pointed to, and the ending still finishes.
 : >"$tmp/no-pages"
 as_friend "HANDS_ON_ONLY=finish sh '$tmp/install.sh'" >"$tmp/nopage.txt" 2>&1 || fail "the ending failed without the page: $(cat "$tmp/nopage.txt")"
 grep -qF 'Settings, Pages' "$tmp/nopage.txt" || fail "without the page's address it did not say where to find it: $(cat "$tmp/nopage.txt")"
 rm -r "$copy" "$tmp/no-pages"
-rm "$bin/gh" "$bin/open" "$bin/xdg-open" "$tmp/never"
+rm "$bin/gh" "$bin/open" "$bin/xdg-open" "$bin/curl" "$tmp/never"
 mv "$bin/gh.real" "$bin/gh"
 # A copy made earlier is brought up to the newest release before its setup runs (shyden-labs/hands-on#138). Its
 # GitHub repository is a bare one here, and a stand-in gh answers for it: the original's newest release is v0.4.0 and
@@ -293,7 +411,7 @@ chmod 0755 "$bin/gh"
 chmod 0666 "$tmp/gh.log"
 bring="HANDS_ON_TTY='$tmp/yes' HANDS_ON_STOP_AT=setup HANDS_ON_NEWEST='${SRC:-/src}'"
 as_friend "$bring sh '$tmp/install.sh'" >"$tmp/brought.txt" 2>&1 || fail "the install over an older copy failed: $(cat "$tmp/brought.txt")"
-for want in 'Your copy is on v0.1.0; the newest is v0.4.0. Updating it first.' "Waiting for your copy's checks" \
+for want in 'Your copy is on v0.1.0; the newest is v0.4.0. Updating it first.' "Waiting for your copy's checks" 'Watch them at https://github.com/friend/hands-on/pull/1/checks' \
   'Your copy is now on v0.4.0.' 'Stopped before setting up your copy, as asked.'; do
   grep -qF -- "$want" "$tmp/brought.txt" || fail "the install over an older copy did not say $want: $(cat "$tmp/brought.txt")"
 done
@@ -301,6 +419,11 @@ grep -qE 'gh pr merge 1 --match-head-commit [0-9a-f]{40} --auto --squash' "$tmp/
 [ "$(look log -1 --format=%s)" = 'chore: update to v0.4.0 (Refs shyden-labs/hands-on#66)' ] ||
   fail "the copy's main is not the update: $(look log -1 --format=%s)"
 [ "$(look rev-parse --abbrev-ref HEAD)" = main ] || fail 'the copy was left off its main'
+# Only Hands-On's own lines, and no update branch left behind once it merged (shyden-labs/hands-on#209).
+if grep -nE "^(Switched to|From |To |remote:| \* (tag|\[new branch\])|Already on|Your branch)" "$tmp/brought.txt"; then
+  fail "the update printed git's own lines: $(cat "$tmp/brought.txt")"
+fi
+[ -z "$(look branch --list 'update/*')" ] || fail "the merged update's branch was left in the copy: $(look branch --list 'update/*')"
 [ -f "$copy/setup.mjs" ] || fail "the copy does not hold the newest release's files"
 grep -q 'open-pull-requests-limit: 0' "$copy/.github/dependabot.yml" || fail "the copy's Dependabot version updates were not kept off"
 [ "$(cat "$copy/choices.json")" = '{"ai":"claude-code"}' ] || fail "the player's settings were not kept"

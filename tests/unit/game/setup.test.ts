@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { RESULTS } from '../../../game/publish.ts';
-import { setUp } from '../../../game/setup.ts';
+import { opener, setUp } from '../../../game/setup.ts';
+
+/** The token pages opened (shyden-labs/hands-on#188), and every other page. */
+const TOKEN_PAGE = 'https://github.com/settings/personal-access-tokens/new?';
+const tokenPages = (opened: string[]) => opened.filter((url) => url.startsWith(TOKEN_PAGE));
+const otherPages = (opened: string[]) => opened.filter((url) => !url.startsWith(TOKEN_PAGE));
 
 interface Setting {
   answers?: string[];
@@ -15,6 +20,14 @@ interface Setting {
   prints?: Record<string, string>;
   /** The answer to the warning before the AI is changed (shyden-labs/hands-on#165): yes unless a test says. */
   consent?: string;
+  /** What follows npm run setup --, such as --new-token. */
+  args?: string[];
+  /** The shared app the copy's page signs in with (shyden-labs/hands-on#185); none means the app does not exist yet. */
+  signIn?: { worker: string; clientId: string; app: string };
+  /** The Worker's answers to whether the app is installed on the copy, in turn; the last one stays. */
+  installed?: boolean[];
+  /** What opening an address in the browser does: nothing, or throws. */
+  openFails?: boolean;
 }
 /** The copy's Dependabot file as it comes from the original, with version updates on (shyden-labs/hands-on#98). */
 const DEPENDABOT_AT = '/code/hands-on/.github/dependabot.yml';
@@ -31,7 +44,13 @@ function copy({
   hidden = ['github_pat_secret'],
   prints = {},
   consent = 'y',
+  args = [],
+  signIn,
+  installed = [true],
+  openFails = false,
 }: Setting = {}) {
+  const opened: string[] = [];
+  const got: string[] = [];
   const disk: Record<string, string> = { [DEPENDABOT_AT]: DEPENDABOT_ON, ...outside };
   const ran: string[] = [];
   const asked: string[] = [];
@@ -39,6 +58,7 @@ function copy({
   const files: Record<string, string> = {};
   const replies = [...answers, consent];
   const paused: number[] = [];
+  const sounded: string[] = [];
   const pastes = [...hidden];
   /** Everything a command was given to read, by the command. */
   const given: Record<string, string> = {};
@@ -55,11 +75,16 @@ function copy({
     root: '/code/hands-on',
     home: '/home/ada',
     env,
+    args,
     read: (path: string) => disk[path] ?? '',
     exists: (path: string) => path in disk,
     save: (path: string, text: string) => void (disk[path] = text),
     pause: (seconds: number) => {
       paused.push(seconds);
+      return Promise.resolve();
+    },
+    playSound: (kind: 'warning') => {
+      sounded.push(kind);
       return Promise.resolve();
     },
     ask: (question) => {
@@ -74,6 +99,15 @@ function copy({
     },
     say: (line) => void said.push(line),
     write: (name, text) => void (files[name] = text),
+    open: (url) => {
+      opened.push(url);
+      if (openFails) throw new Error('no browser');
+    },
+    get: (url) => {
+      got.push(url);
+      return Promise.resolve({ installed: (installed.length > 1 ? installed.shift() : installed[0]) ?? false });
+    },
+    ...(signIn && { signIn }),
     run: (command, args, input) => {
       const call = [command, ...args].join(' ');
       ran.push(call);
@@ -83,7 +117,7 @@ function copy({
       return Object.entries(output).find(([start]) => call.startsWith(start))?.[1] ?? '';
     },
   });
-  return { asked, ran, said, files, disk, given, paused, done: setting };
+  return { asked, ran, said, files, disk, given, paused, sounded, opened, got, done: setting };
 }
 
 /** What the wizard saves for everything it does not ask, for a player who picked OpenAI Codex (shyden-labs/hands-on#90). */
@@ -117,6 +151,7 @@ describe('setting up a copy', () => {
       'gh repo view --json owner --jq .owner.login',
       'gh secret set HANDS_ON_UPDATE_TOKEN',
       'gh variable set HANDS_ON_UPDATE_TOKEN_EXPIRES --body 2027-12-13',
+      'gh api --method PUT repos/{owner}/{repo}/vulnerability-alerts',
       'gh api --method PATCH repos/{owner}/{repo} -F allow_auto_merge=true',
       'gh api repos/{owner}/{repo}/rulesets',
       'gh api --method POST repos/{owner}/{repo}/rulesets --input -',
@@ -178,6 +213,7 @@ describe('setting up a copy', () => {
     ['gh auth status', 'not logged in', 'Sign in to GitHub first'],
     ['gh api --method POST repos/{owner}/{repo}/pages', 'HTTP 403', 'Turning on GitHub Pages'],
     ['gh secret set', 'HTTP 403', 'Saving the update token'],
+    ['gh api --method PUT repos/{owner}/{repo}/vulnerability-alerts', 'HTTP 403', 'Turning on the dependency graph'],
     ['gh api --method POST repos/{owner}/{repo}/rulesets', 'HTTP 422', 'Letting updates merge themselves'],
     ['node record.mjs', 'no network', 'Publishing the page'],
   ])('stops and says what to do when "%s" fails', async (start, why, says) => {
@@ -193,7 +229,7 @@ describe('setting up a copy', () => {
     expect(asked).toEqual([
       'What name should your page show? ',
       'Which coding AI do you use?\n  1. Claude Code\n  2. OpenAI Codex\n  3. Cursor (now Grok Build)\n  4. Gemini CLI\n  5. Antigravity CLI\n  6. GitHub Copilot\n  7. Another coding AI\n  8. A chat AI that reads no files\nType its number: ',
-      'Change your AI now? (y/n) ',
+      'Accept this warning and continue? (y/n) ',
       'Paste the token here (it shows as stars): ',
     ]);
   });
@@ -266,7 +302,7 @@ describe('setting up a copy', () => {
       outside: { '/home/ada/.claude/CLAUDE.md': before },
     });
     expect(await done).toBe(true);
-    expect(asked).toContain('Change your AI now? (y/n) ');
+    expect(asked).toContain('Accept this warning and continue? (y/n) ');
     expect(paused).toEqual([5]);
     expect(said.join('\n')).toMatch(/WARNING/);
     expect(disk['/home/ada/.claude/CLAUDE.md']).toBe(before);
@@ -287,10 +323,17 @@ describe('setting up a copy', () => {
     expect(said.slice(report)).toContain('  ~/.claude/settings.json');
   });
 
+  // The warning sounds to draw the player to it, as Hands-On's sound is on by default (shyden-labs/hands-on#167).
+  it('sounds the warning as it shows', async () => {
+    const { sounded, done } = copy({ answers: ['Ada', '1'] });
+    expect(await done).toBe(true);
+    expect(sounded).toEqual(['warning']);
+  });
+
   it('asks nothing for an AI whose files it does not change', async () => {
     const { asked, paused, done } = copy({ answers: ['Ada', '7'] });
     expect(await done).toBe(true);
-    expect(asked).not.toContain('Change your AI now? (y/n) ');
+    expect(asked).not.toContain('Accept this warning and continue? (y/n) ');
     expect(paused).toEqual([]);
   });
 
@@ -357,6 +400,109 @@ const RULESET = {
   ],
 };
 
+/** A copy set up before: its saved answers, as setup and npm run settings write them (shyden-labs/hands-on#208). */
+const SAVED_PLAYER = '/code/hands-on/player.json';
+const SAVED_CHOICES = '/code/hands-on/choices.json';
+const HANDS_ON_LINE = 'Hands-On: at the start of every session, read /code/hands-on/skills/hands-on/SKILL.md and follow it.';
+const CODEX_AGENTS = '/home/ada/.codex/AGENTS.md';
+const savedChoices = { call: 'Ada L', ai: 'codex', mode: 'full', fullyHandsOn: 'read-only', notify: 'never', sound: false };
+const NAME_QUESTION = 'What name should your page show? ';
+const AI_QUESTION = /Which coding AI/;
+const KEPT = 'Your answers were kept: change them with npm run settings';
+
+describe('running setup again on a copy set up before (shyden-labs/hands-on#208)', () => {
+  it('keeps every saved answer, asking none of them again, and says so once', async () => {
+    const run = copy({
+      answers: [],
+      outside: {
+        [SAVED_PLAYER]: JSON.stringify({ name: 'Ada', zone: 'Asia/Jakarta', about: 'Learning Rust' }),
+        [SAVED_CHOICES]: JSON.stringify(savedChoices),
+        [CODEX_AGENTS]: `${HANDS_ON_LINE}\n`,
+      },
+    });
+    expect(await run.done).toBe(true);
+    expect(run.asked).not.toContain(NAME_QUESTION);
+    expect(run.asked.filter((q) => AI_QUESTION.test(q))).toEqual([]);
+    expect(JSON.parse(run.files['player.json'] ?? '{}')).toEqual({ name: 'Ada', zone: 'Europe/London', about: 'Learning Rust' });
+    expect(JSON.parse(run.files['choices.json'] ?? '{}')).toEqual(savedChoices);
+    expect(run.said.filter((line) => line === KEPT)).toHaveLength(1);
+  });
+
+  it('asks nothing before changing an AI whose files already use Hands-On', async () => {
+    const run = copy({
+      answers: [],
+      consent: 'n',
+      outside: {
+        [SAVED_PLAYER]: JSON.stringify({ name: 'Ada', zone: 'Asia/Jakarta' }),
+        [SAVED_CHOICES]: JSON.stringify(savedChoices),
+        [CODEX_AGENTS]: `My own rules\n${HANDS_ON_LINE}\n`,
+      },
+    });
+    expect(await run.done).toBe(true);
+    expect(run.asked.filter((q) => /\(y\/n\)/.test(q))).toEqual([]);
+    expect(run.sounded).toEqual([]);
+    expect(run.disk[CODEX_AGENTS]).toBe(`My own rules\n${HANDS_ON_LINE}\n`);
+  });
+
+  it('still warns before changing an AI whose files do not use Hands-On yet', async () => {
+    const run = copy({
+      answers: [],
+      outside: { [SAVED_PLAYER]: JSON.stringify({ name: 'Ada', zone: 'Asia/Jakarta' }), [SAVED_CHOICES]: JSON.stringify(savedChoices) },
+    });
+    expect(await run.done).toBe(true);
+    expect(run.asked.filter((q) => /\(y\/n\)/.test(q))).toHaveLength(1);
+    expect(run.sounded).toEqual(['warning']);
+  });
+
+  it('asks only a question with no saved answer, keeping the rest', async () => {
+    const run = copy({
+      answers: ['2'],
+      outside: { [SAVED_PLAYER]: JSON.stringify({ name: 'Ada', zone: 'Asia/Jakarta' }) },
+    });
+    expect(await run.done).toBe(true);
+    expect(run.asked).not.toContain(NAME_QUESTION);
+    expect(run.asked.filter((q) => AI_QUESTION.test(q))).toHaveLength(1);
+    expect(JSON.parse(run.files['player.json'] ?? '{}')).toMatchObject({ name: 'Ada' });
+    expect(JSON.parse(run.files['choices.json'] ?? '{}')).toMatchObject({ ai: 'codex', call: 'Ada' });
+  });
+
+  it('gives an answer a newer release added its default, keeping the saved ones', async () => {
+    const { sound: _added, ...older } = savedChoices;
+    const run = copy({
+      answers: [],
+      outside: {
+        [SAVED_PLAYER]: JSON.stringify({ name: 'Ada', zone: 'Asia/Jakarta' }),
+        [SAVED_CHOICES]: JSON.stringify(older),
+        [CODEX_AGENTS]: `${HANDS_ON_LINE}\n`,
+      },
+    });
+    expect(await run.done).toBe(true);
+    expect(JSON.parse(run.files['choices.json'] ?? '{}')).toEqual({ ...older, sound: true });
+  });
+
+  it('asks again when a saved file cannot be read as answers, rather than stopping', async () => {
+    const run = copy({ outside: { [SAVED_PLAYER]: '{ not json', [SAVED_CHOICES]: '["codex"]' } });
+    expect(await run.done).toBe(true);
+    expect(run.asked).toContain(NAME_QUESTION);
+    expect(run.asked.filter((q) => AI_QUESTION.test(q))).toHaveLength(1);
+    expect(run.said).not.toContain(KEPT);
+  });
+
+  it('asks again for a saved answer that is empty', async () => {
+    const run = copy({ outside: { [SAVED_PLAYER]: JSON.stringify({ name: '  ' }), [SAVED_CHOICES]: 'null' } });
+    expect(await run.done).toBe(true);
+    expect(run.asked).toContain(NAME_QUESTION);
+    expect(JSON.parse(run.files['player.json'] ?? '{}')).toMatchObject({ name: 'Ada' });
+  });
+
+  it('asks everything on a copy never set up, and says nothing was kept', async () => {
+    const run = copy();
+    expect(await run.done).toBe(true);
+    expect(run.asked).toContain(NAME_QUESTION);
+    expect(run.said).not.toContain(KEPT);
+  });
+});
+
 describe('letting new releases reach the copy by themselves', () => {
   it("opens GitHub's token page filled in, and says which repository to pick", async () => {
     const { done, said } = copy();
@@ -385,6 +531,18 @@ describe('letting new releases reach the copy by themselves', () => {
     expect(ran.filter((call) => call.startsWith('gh secret set') || call.startsWith('gh variable set'))).toEqual([]);
     expect(said).toContain('The update token is already saved, and lasts until 2027-12-13.');
   });
+  // A token deleted or revoked on GitHub still has a far expiry saved, so the owner can ask for a new one
+  // (shyden-labs/hands-on#183), as the update check's message tells them to.
+  it('asks for a new token when told to with --new-token, even one with more than 30 days left', async () => {
+    const { done, ran, asked, said } = copy({
+      prints: { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-12-13\n' },
+      args: ['--new-token'],
+    });
+    expect(await done).toBe(true);
+    expect(asked.filter((q) => q.startsWith('Paste the token'))).toHaveLength(1);
+    expect(ran).toContain('gh secret set HANDS_ON_UPDATE_TOKEN');
+    expect(said).not.toContain('The update token is already saved, and lasts until 2027-12-13.');
+  });
   it.each([
     ['it expires within 30 days', { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-01-10\n' }, {}],
     ['there is none', { 'gh secret list': 'SONAR_TOKEN\n', 'gh variable get': '2027-12-13\n' }, {}],
@@ -395,6 +553,36 @@ describe('letting new releases reach the copy by themselves', () => {
     expect(await done).toBe(true);
     expect(asked.filter((q) => q.startsWith('Paste the token'))).toHaveLength(1);
     expect(ran).toContain('gh secret set HANDS_ON_UPDATE_TOKEN');
+  });
+
+  // The token page opens by itself, prefilled, as the app's install page does (shyden-labs/hands-on#188); its address is
+  // still printed, for when no browser opens.
+  it('opens the prefilled new-token page in the browser, and still prints its address', async () => {
+    const { done, opened, said } = copy({});
+    expect(await done).toBe(true);
+    const [page] = tokenPages(opened);
+    expect(tokenPages(opened)).toHaveLength(1);
+    expect(new URL(page ?? 'https://x').searchParams.get('name')).toBe('Hands-On updates');
+    expect(said.some((line) => line.includes(page ?? 'none'))).toBe(true);
+  });
+  it('carries on with the printed address when no browser opens', async () => {
+    const { done, opened, ran } = copy({ openFails: true });
+    expect(await done).toBe(true);
+    expect(tokenPages(opened)).toHaveLength(1);
+    expect(ran).toContain('gh secret set HANDS_ON_UPDATE_TOKEN');
+  });
+  it('opens the new-token page with --new-token too', async () => {
+    const { done, opened } = copy({
+      prints: { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-12-13\n' },
+      args: ['--new-token'],
+    });
+    expect(await done).toBe(true);
+    expect(tokenPages(opened)).toHaveLength(1);
+  });
+  it('opens no token page when the saved token is kept', async () => {
+    const { done, opened } = copy({ prints: { 'gh secret list': 'HANDS_ON_UPDATE_TOKEN\n', 'gh variable get': '2027-12-13\n' } });
+    expect(await done).toBe(true);
+    expect(tokenPages(opened)).toEqual([]);
   });
 
   it('stops and says what to do when no token is pasted', async () => {
@@ -433,5 +621,78 @@ describe('letting new releases reach the copy by themselves', () => {
     const { done, ran } = copy({ prints: { 'gh api repos/{owner}/{repo}/rulesets': '[{"id":7,"name":"main"}]\n' } });
     expect(await done).toBe(true);
     expect(ran.join('\n')).not.toContain('--method POST repos/{owner}/{repo}/rulesets');
+  });
+});
+
+// Sign in with GitHub (shyden-labs/hands-on#185): the setup has the shared Hands-On app installed on the copy.
+describe('letting the page sign its owner in', () => {
+  const signIn = { worker: 'https://sign-in.test', clientId: 'Iv1.test', app: 'hands-on' };
+  const INSTALL = 'https://github.com/apps/hands-on/installations/new';
+  /** The pauses the setup makes without this step, such as the warning's wait. */
+  const pausesWithout = async () => {
+    const { done, paused } = copy();
+    await done;
+    return paused.length;
+  };
+
+  it("opens the app's install page, waits until it is installed, and goes on", async () => {
+    const { done, said, opened, got, paused } = copy({ signIn, installed: [false, false, true] });
+    expect(await done).toBe(true);
+    expect(said).toContain(`Opening ${INSTALL} so your page can sign you in. If it does not open, go there yourself.`);
+    expect(otherPages(opened)).toEqual([INSTALL]);
+    expect(got).toEqual(Array(3).fill('https://sign-in.test/installed?repo=ada/hands-on'));
+    expect(paused.length - (await pausesWithout()), 'one 5 s wait between each ask').toBe(2);
+    expect(paused.at(-1)).toBe(5);
+    expect(said).toContain('Done: Letting your page sign you in');
+    expect(said.indexOf('Done: Letting your page sign you in')).toBeGreaterThan(said.indexOf('Done: Turning on GitHub Pages'));
+  });
+
+  it('opens nothing when the app is already installed, as on a second run', async () => {
+    const { done, said, opened } = copy({ signIn, installed: [true] });
+    expect(await done).toBe(true);
+    expect(otherPages(opened)).toEqual([]);
+    expect(said).toContain('Done: Letting your page sign you in');
+  });
+
+  it('still prints the address and waits when no browser opens', async () => {
+    const { done, said } = copy({ signIn, installed: [false, true], openFails: true });
+    expect(await done).toBe(true);
+    expect(said).toContain(`Opening ${INSTALL} so your page can sign you in. If it does not open, go there yourself.`);
+  });
+
+  it('stops after 10 minutes, naming what it waited for', async () => {
+    const { done, said, paused } = copy({ signIn, installed: [false] });
+    expect(await done).toBe(false);
+    expect(paused.length - (await pausesWithout())).toBe(120);
+    expect(paused.at(-1)).toBe(5);
+    expect(said).toContain(
+      'Letting your page sign you in did not work: the Hands-On app was not installed on ada/hands-on within 10 minutes. Put that right, then run this again.',
+    );
+  });
+
+  it("stops, naming why, when the copy's GitHub address cannot be read", async () => {
+    const { done, said, got } = copy({ signIn, origin: '/somewhere/on/disk' });
+    expect(await done).toBe(false);
+    expect(got).toEqual([]);
+    expect(said).toContain(
+      "Letting your page sign you in did not work: git's origin, /somewhere/on/disk, is not a GitHub repository. Put that right, then run this again.",
+    );
+  });
+
+  it('is left out while the shared app does not exist yet', async () => {
+    const { done, said, opened, got } = copy();
+    expect(await done).toBe(true);
+    expect(said.join('\n')).not.toContain('sign you in');
+    expect([otherPages(opened), got]).toEqual([[], []]);
+  });
+});
+
+describe('opening an address in the browser', () => {
+  it.each([
+    ['darwin', ['open', ['https://x.test']]],
+    ['linux', ['xdg-open', ['https://x.test']]],
+    ['win32', ['cmd', ['/c', 'start', '""', 'https://x.test']]],
+  ] as const)('on %s', (platform, command) => {
+    expect(opener(platform, 'https://x.test')).toEqual(command);
   });
 });

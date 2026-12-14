@@ -1,5 +1,6 @@
 // The setup wizard's steps: makes a fresh copy of this repository belong to its new owner.
 
+import { SIGN_IN } from './sign-in.ts';
 import { agreeToChange, aiFiles, backUp, backupReport, LEFT_AS_IT_WAS, type Backup } from './consent.ts';
 import { installClaudeCode } from './hooks.ts';
 import { Buffer } from 'node:buffer';
@@ -13,7 +14,27 @@ import { isOriginal, liveVersion } from './update.ts';
  * Runs a command in the copy and keeps what it prints, so the wizard shows only its own messages. When the command
  * fails, what it said is the reason given.
  */
-export function quietly(root: string): Wizard['run'] {
+/** Long enough for the slowest command, npm ci; a call past it is stopped and named (shyden-labs/hands-on#175). */
+const LIMIT_MS = 10 * 60 * 1000;
+
+/** A time limit in words: seconds under a minute, else minutes. */
+const inWords = (ms: number) => (ms < 60_000 ? String(ms / 1000) + ' seconds' : String(ms / 60_000) + ' minutes');
+
+/** A test can shorten the limit with this, to watch a real install stop on a hung call (shyden-labs/hands-on#175). */
+const LIMIT_SETTING = 'HANDS_ON_CALL_LIMIT_SECONDS';
+
+/** The limit set in the environment, else 10 minutes; anything but a whole number of seconds above 0 is refused. */
+function limitSet(): number {
+  const value = process.env[LIMIT_SETTING];
+  if (!value) return LIMIT_MS;
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Error(`${LIMIT_SETTING} must be a whole number of seconds above 0, not ${JSON.stringify(value)}.`);
+  }
+  return Number(value) * 1000;
+}
+
+/** Runs commands in the copy, each stopped after `limitMs` (10 minutes in the install) naming itself. */
+export function quietly(root: string, limitMs = limitSet()): Wizard['run'] {
   return (command, args, input) => {
     try {
       // Input, such as a secret, goes in on stdin so it never shows in the list of running commands.
@@ -22,9 +43,15 @@ export function quietly(root: string): Wizard['run'] {
         encoding: 'utf8',
         input,
         stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        timeout: limitMs,
       });
     } catch (error) {
-      const { stderr } = error as { stderr?: string };
+      const { stderr, code } = error as { stderr?: string; code?: string };
+      if (code === 'ETIMEDOUT') {
+        throw new Error(`\`${[command, ...args].join(' ')}\` did not finish within ${inWords(limitMs)}, so it was stopped.`, {
+          cause: error,
+        });
+      }
       throw new Error(stderr?.trim() || (error as Error).message, { cause: error });
     }
   };
@@ -44,6 +71,8 @@ export interface Wizard {
   root: string;
   home: string;
   env: Record<string, string | undefined>;
+  /** What follows npm run setup --: --new-token replaces a saved update token (shyden-labs/hands-on#183). */
+  args: string[];
   /** Reads a file outside the copy by absolute path: empty when there is none. */
   read: (path: string) => string;
   /** Saves a file outside the copy by absolute path, making its folders. */
@@ -52,8 +81,47 @@ export interface Wizard {
   exists: (path: string) => boolean;
   /** Waits, throwing away whatever is typed meanwhile (shyden-labs/hands-on#165). */
   pause: (seconds: number) => Promise<void>;
+  /** Plays the warning's or the finish's sound (shyden-labs/hands-on#167). */
+  playSound: (kind: 'warning') => Promise<void>;
   /** Runs a command, giving it input to read when there is some, and throws what it said if it fails. */
   run: (command: string, args: string[], input?: string) => string;
+  /** Opens an address in the player's browser (shyden-labs/hands-on#185; shyden-labs/hands-on#188 reuses it). */
+  open: (url: string) => void;
+  /** Asks an address for JSON. */
+  get: (url: string) => Promise<unknown>;
+  /** The shared app the copy's page signs in with: SIGN_IN unless a test says. */
+  signIn?: { worker: string; clientId: string; app: string };
+}
+
+/** The command that opens an address in the browser, on each system. */
+export function opener(platform: NodeJS.Platform, url: string): [command: string, args: string[]] {
+  if (platform === 'darwin') return ['open', [url]];
+  if (platform === 'win32') return ['cmd', ['/c', 'start', '""', url]];
+  return ['xdg-open', [url]];
+}
+
+/**
+ * Has the shared Hands-On app installed on the copy, so its page can sign its owner in (shyden-labs/hands-on#185):
+ * opens the app's install page, then asks the sign-in Worker every 5 seconds, for up to 10 minutes, until it is.
+ */
+async function letPageSignIn({ run, say, open, get, pause }: Wizard, { worker, app }: { worker: string; app: string }): Promise<void> {
+  const origin = run('git', ['remote', 'get-url', 'origin']).trim();
+  const repo = /github\.com[/:]([\w-]+\/[\w.-]+?)(?:\.git)?$/.exec(origin)?.[1];
+  if (!repo) throw new Error(`git's origin, ${origin}, is not a GitHub repository`);
+  const installed = async () => ((await get(`${worker}/installed?repo=${repo}`)) as { installed?: boolean }).installed === true;
+  if (await installed()) return;
+  const address = `https://github.com/apps/${app}/installations/new`;
+  say(`Opening ${address} so your page can sign you in. If it does not open, go there yourself.`);
+  try {
+    open(address);
+  } catch {
+    // No browser here: the address is printed above.
+  }
+  for (let tries = 0; tries < 120; tries++) {
+    await pause(5);
+    if (await installed()) return;
+  }
+  throw new Error(`the Hands-On app was not installed on ${repo} within 10 minutes`);
 }
 
 const because = (error: unknown) => (error as Error).message.trim();
@@ -74,6 +142,25 @@ export async function needed({ ask, say }: Pick<Wizard, 'ask' | 'say'>, question
 }
 
 const askName = (wizard: Wizard) => needed(wizard, 'What name should your page show? ');
+
+/** Said when setup runs again on a copy set up before and keeps its answers (shyden-labs/hands-on#208). */
+export const KEPT = 'Your answers were kept: change them with npm run settings';
+
+/**
+ * What a copy set up before saved in one of its files, or nothing. Running setup again keeps these answers and asks only
+ * what is missing, as an upgrade keeps a user's configuration (shyden-labs/hands-on#208; Debian's debconf asks a question
+ * already seen only once).
+ */
+function savedIn({ read, root }: Pick<Wizard, 'read' | 'root'>, name: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(read(`${root}/${name}`) || '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value : undefined);
 
 function turnOnPages({ run }: Wizard): void {
   try {
@@ -100,10 +187,10 @@ function savedTokenExpiry(run: Wizard['run']): Date | undefined {
   }
 }
 
-async function saveUpdateToken({ run, say, askHidden, now }: Wizard): Promise<void> {
+async function saveUpdateToken({ run, say, askHidden, now, args, open }: Wizard): Promise<void> {
   // Running the setup again keeps a token with more than 30 days left (shyden-labs/hands-on#96).
   const saved = savedTokenExpiry(run);
-  if (saved && saved.getTime() - now.getTime() > 30 * 24 * 60 * 60 * 1000) {
+  if (!args.includes('--new-token') && saved && saved.getTime() - now.getTime() > 30 * 24 * 60 * 60 * 1000) {
     say(`The update token is already saved, and lasts until ${saved.toISOString().slice(0, 10)}.`);
     return;
   }
@@ -113,7 +200,13 @@ async function saveUpdateToken({ run, say, askHidden, now }: Wizard): Promise<vo
   for (const [field, value] of Object.entries(fields)) page.searchParams.set(field, value);
   for (const permission of ['contents', 'pull_requests', 'workflows']) page.searchParams.set(permission, 'write');
   say('New Hands-On releases reach your copy by themselves, with a token only your copy can use.');
+  // It opens by itself, as the app's install page does (shyden-labs/hands-on#188); the address is printed for when not.
   say(`Open ${page.href}`);
+  try {
+    open(page.href);
+  } catch {
+    // No browser here: the address is printed above.
+  }
   say('Under "Repository access", pick "Only select repositories" and choose hands-on, then press "Generate token" and copy it.');
   const token = (await askHidden('Paste the token here (it shows as stars): ')).trim();
   if (!token) throw new Error('no token was pasted');
@@ -253,6 +346,12 @@ export const defaultChoices = (name: string, ai: string) => ({
 /** The line that makes the player's AI use Hands-On every session. */
 const lineFor = (root: string) => `Hands-On: at the start of every session, read ${root}/skills/hands-on/SKILL.md and follow it.`;
 
+/** Whether the AI's own instructions already hold Hands-On's line, as an earlier setup left them. */
+function usesHandsOn(wizard: Pick<Wizard, 'home' | 'env' | 'read' | 'root'>, ai: string): boolean {
+  const path = instructionsFor(ai, wizard)?.path;
+  return path !== undefined && wizard.read(path).includes(lineFor(wizard.root));
+}
+
 /**
  * Where each AI reads the player's own instructions for every project, and how the file starts. A shared file gets the
  * line added; a file of Hands-On's own is written whole.
@@ -324,16 +423,22 @@ export function tellTheAi(wizard: Pick<Wizard, 'read' | 'save' | 'say' | 'root' 
 
 /** Sets the copy up. Returns whether every step worked. */
 export async function setUp(wizard: Wizard): Promise<boolean> {
-  const { run, say, write, zone } = wizard;
+  const { run, say, write, zone, signIn = SIGN_IN } = wizard;
   if (isOriginal(run)) {
     say('This is the original, not a copy of it. Run this in your copy.');
     return false;
   }
-  const name = await askName(wizard);
-  const choices = defaultChoices(name, await choose(wizard, 'Which coding AI do you use?', AIS));
-  // Before the AI's own files change, a warning, a wait and a yes, and a backup (shyden-labs/hands-on#165).
+  const player = savedIn(wizard, 'player.json');
+  const chosen = savedIn(wizard, 'choices.json');
+  const name = text(player['name']) ?? (await askName(wizard));
+  const ai = text(chosen['ai']) ?? (await choose(wizard, 'Which coding AI do you use?', AIS));
+  const choices = { ...defaultChoices(name, ai), ...chosen, ai };
+  if (text(player['name']) || text(chosen['ai'])) say(KEPT);
+  // Before the AI's own files change, a warning, a wait and a yes, and a backup (shyden-labs/hands-on#165). An AI whose
+  // instructions already hold Hands-On's line was agreed to before, so it is not asked again (shyden-labs/hands-on#208).
   const files = aiFiles(choices.ai, wizard);
-  let agreed = files.length === 0;
+  const told = usesHandsOn(wizard, choices.ai);
+  let agreed = files.length === 0 || told;
   let backups: Backup[] = [];
   const steps: [what: string, step: () => unknown][] = [
     ['Sign in to GitHub first, with: gh auth login. Checking it', () => run('gh', ['auth', 'status'])],
@@ -348,19 +453,20 @@ export async function setUp(wizard: Wizard): Promise<boolean> {
     [
       'Saving your name, time zone and choices',
       () => {
-        write('player.json', `${JSON.stringify({ name, zone })}\n`);
+        write('player.json', `${JSON.stringify({ ...player, name, zone })}\n`);
         write('choices.json', `${JSON.stringify(choices)}\n`);
       },
     ],
     [
       'Telling your AI to use Hands-On every session',
       async () => {
-        if (!agreed) agreed = await agreeToChange(wizard, files);
+        // Sound is on in a new setup: the player turns it off later in npm run settings (shyden-labs/hands-on#167).
+        if (!agreed) agreed = await agreeToChange({ ...wizard, sound: () => wizard.playSound('warning') }, files);
         if (!agreed) {
           say(LEFT_AS_IT_WAS);
           return SKIPPED;
         }
-        backups = backUp(wizard, files);
+        if (!told) backups = backUp(wizard, files);
         tellTheAi(wizard, choices.ai);
         return undefined;
       },
@@ -384,6 +490,7 @@ export async function setUp(wizard: Wizard): Promise<boolean> {
         turnOnPages(wizard);
       },
     ],
+    ...(signIn.app ? [['Letting your page sign you in', () => letPageSignIn(wizard, signIn)] as [string, () => unknown]] : []),
     [
       "Turning off Dependabot's version updates, which each release brings instead",
       () => {
@@ -397,6 +504,13 @@ export async function setUp(wizard: Wizard): Promise<boolean> {
       },
     ],
     ['Saving the update token', () => saveUpdateToken(wizard)],
+    [
+      // Dependency review asks GitHub for the dependency diff, which a copy made from the template is refused while
+      // its Dependabot alerts are off. Turning them on also turns on the dependency graph (GitHub REST API, "Enable
+      // vulnerability alerts"; shyden-labs/hands-on#177). Asking again when they are on changes nothing.
+      'Turning on the dependency graph and Dependabot alerts',
+      () => run('gh', ['api', '--method', 'PUT', 'repos/{owner}/{repo}/vulnerability-alerts']),
+    ],
     [
       'Letting updates merge themselves',
       () => {

@@ -11,6 +11,7 @@
 # HANDS_ON_STOP_AT=sign-in: stop before signing in to GitHub; =copy: stop after it; =setup: stop before the setup
 # (the automatic checks use them). HANDS_ON_NEWEST: a folder holding the newest release's code, used instead of
 # downloading it (the automatic checks give the code under test).
+# HANDS_ON_PAGE_WAIT: seconds the finish waits for GitHub to publish the copy's page (3 minutes; the checks use 0).
 # HANDS_ON_ONLY=finish: after step 5, show only the ending (the automatic checks use it).
 # HANDS_ON_TTY: where the answers are typed (the terminal); the automatic checks give a file of answers.
 set -eu
@@ -42,18 +43,64 @@ next() {
   say "Step $step of $STEPS: $*"
 }
 
-# The finish line (shyden-labs/hands-on#137; Shyden chose design D, 2026-12-13): a boxed banner, then short blocks
-# spaced apart: carry on as normal, the command that starts the AI chosen (shyden-labs/hands-on#125), and the copy's
-# page, read from GitHub (REST API, GET /repos/{owner}/{repo}/pages). Plain ASCII, nothing wider than 80 columns.
+# Opens a page in the browser, where there is one; the page's address is shown too, for when there is none.
+open_page() {
+  case "$(uname -s)" in
+    Darwin) open "$1" >/dev/null 2>&1 || : ;;
+    *) if command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1 || :; fi ;;
+  esac
+}
+
+# The finish line (shyden-labs/hands-on#137; Shyden chose design D, 2026-12-13): short blocks spaced apart, plain
+# ASCII, nothing wider than 80 columns. The success screen comes last, once the page is published and opened
+# (shyden-labs/hands-on#189; Shyden, 2026-12-13): first the page (read from GitHub, REST API, GET
+# /repos/{owner}/{repo}/pages), updates and the user guide; then the fireworks; after them only carry on as normal, the
+# command that starts the AI chosen (shyden-labs/hands-on#125), and the pre-release line with the bug link.
 finish() {
-  start="$(node "$COPY/start.mjs" 2>/dev/null)" || start=''
-  page="$(cd "$COPY" 2>/dev/null && gh api 'repos/{owner}/{repo}/pages' --jq .html_url 2>/dev/null)" || page=''
+  start="$(limited 'start.mjs' 60 node "$COPY/start.mjs" 2>/dev/null)" || start=''
+  page="$(cd "$COPY" 2>/dev/null && limited 'gh api pages' 60 gh api 'repos/{owner}/{repo}/pages' --jq .html_url 2>/dev/null)" || page=''
+  repo="$(cd "$COPY" 2>/dev/null && limited 'gh repo view' 60 gh repo view --json url --jq .url 2>/dev/null)" || repo=''
   say ''
-  say '   +=============================================+'
-  say '   |                                             |'
-  say "   |   \\o/  YOU'RE ALL SET!  Hands-On is ready.  |"
-  say '   |                                             |'
-  say '   +=============================================+'
+  if [ -n "$page" ]; then
+    say '   Your progress shows on your page:'
+    say ''
+    say "       $page"
+  else
+    say '   Your progress shows on your page. Its address'
+    say '   is under Settings, Pages, in your hands-on'
+    say '   repository on GitHub.'
+  fi
+  say ''
+  say '   Updates come by themselves once a day (on by default).'
+  say '   In your hands-on folder, run:'
+  say ''
+  say '       gh workflow run follow-releases       (update now)'
+  say '       gh workflow disable follow-releases   (turn updates off)'
+  say '       gh workflow enable follow-releases    (turn them on again)'
+  say ''
+  say '   Or use the Actions tab of your hands-on repository on GitHub.'
+  say '   Everything else you can change is in the user guide:'
+  say ''
+  say '       https://github.com/shyden-labs/hands-on/blob/main/docs/using.md'
+  say ''
+  if ! open_copy "$repo" "$page"; then
+    fail "your page is not published yet, after waiting ${HANDS_ON_PAGE_WAIT:-180} s." \
+      "Your copy is set up. Your page shows at $page within a few minutes; if it does not, look under Settings, Pages, in your hands-on repository on GitHub."
+  fi
+  # Design 4, fireworks, in bold white on green (Shyden, 2026-12-13, shyden-labs/hands-on#168); no colour with NO_COLOR
+  # (no-color.org) or TERM=dumb. Each row is padded so the green makes one block.
+  green='' plain=''
+  if [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+    green="$(printf '\033[1;97;42m')" plain="$(printf '\033[0m')"
+  fi
+  s1='  *   .    +    *    .   *    +   .    *   .   +    *'
+  s2=' .   +   *   .    *   +    .   *    +   *   .   +'
+  s3='  +   *   .   *    +   .   *    .   +    *   .   *'
+  say ''
+  for row in '' "$s1" "$s2" "$s3" '' "          YOU'RE ALL SET!   Hands-On is ready." '' "$s3" "$s2" "$s1" ''; do
+    printf '   %s%-56s%s\n' "$green" "$row" "$plain"
+  done
+  fanfare
   say ''
   say '   Keep working on your own projects as normal:'
   say '   every piece you write with your AI counts.'
@@ -67,18 +114,6 @@ finish() {
     say '   your coding AI in your project.'
   fi
   say ''
-  if [ -n "$page" ]; then
-    say '   Your progress shows on your page:'
-    say ''
-    say "       $page"
-  else
-    say '   Your progress shows on your page. Its address'
-    say '   is under Settings, Pages, in your hands-on'
-    say '   repository on GitHub.'
-  fi
-  say ''
-  say "   And voilà, you're on your way!"
-  say ''
   say '   ---------------------------------------------'
   say '   Pre-release: if something goes wrong, please'
   say '   report it, with screenshots or a video, at'
@@ -86,10 +121,57 @@ finish() {
   say ''
 }
 
+# The level-up fanfare Shyden chose (shyden-labs/hands-on#168), from the copy's sounds/success.wav: afplay on a Mac,
+# paplay or aplay on Linux, else the terminal bell once. Never with Hands-On's sound off in the copy's choices.json.
+fanfare() {
+  if grep -q '"sound": *false' "$COPY/choices.json" 2>/dev/null; then return 0; fi
+  sound="$COPY/sounds/success.wav"
+  if [ -f "$sound" ]; then
+    case "$(uname -s)" in
+      Darwin) afplay "$sound" 2>/dev/null && return 0 ;;
+      *)
+        paplay "$sound" 2>/dev/null && return 0
+        aplay -q "$sound" 2>/dev/null && return 0
+        ;;
+    esac
+  fi
+  printf '\a'
+}
+
+# The new copy's repository, opened at once, and its page once GitHub has published it, which takes a minute or two
+# for a new site: looked at every 10 s, up to HANDS_ON_PAGE_WAIT seconds (3 minutes), then left at its address.
+open_copy() {
+  repo="$1" page="$2"
+  # Its address in words too, for a computer with no browser to open it in.
+  [ -z "$repo" ] || { say '   Your repository on GitHub:'; say ''; say "       $repo"; say ''; }
+  if [ -z "$page" ]; then
+    [ -z "$repo" ] || { say '   Opening your repository in your browser.'; open_page "$repo"; }
+    return 0
+  fi
+  wait="${HANDS_ON_PAGE_WAIT:-180}" waited=0
+  until curl -fsI -o /dev/null "$page" 2>/dev/null; do
+    if [ "$waited" -ge "$wait" ]; then
+      [ -z "$repo" ] || { say '   Opening your repository in your browser.'; open_page "$repo"; }
+      return 1
+    fi
+    [ "$waited" -gt 0 ] || say '   Waiting for GitHub to publish your page (this takes a minute or two)...'
+    sleep 10
+    waited=$((waited + 10))
+  done
+  say '   Opening your repository and your page in your browser.'
+  [ -z "$repo" ] || open_page "$repo"
+  open_page "$page"
+}
+
 # Every failure says what went wrong and what to do next, then stops.
 fail() {
   reason="$1"
   then_do="$2"
+  # A call stopped at its limit is the reason, wherever the install noticed it.
+  if [ -n "$work" ] && [ -s "$work/stopped" ]; then
+    reason="$(cat "$work/stopped")"
+    then_do="$STOPPED_NEXT"
+  fi
   say ''
   say "That did not work: $reason"
   say "$then_do"
@@ -99,7 +181,110 @@ fail() {
 cleanup() { if [ -n "$work" ]; then rm -rf "$work"; fi; }
 trap cleanup EXIT
 
+# A fetch that fails for a moment is tried again within its step, 5 s then 15 s apart, each failure named, and fails at
+# the third (shyden-labs/hands-on#205; industry standard: retries with backoff for transient network failures). Its
+# notes go to the error stream, so a fetch read inside $( ) keeps them on screen.
+again() {
+  what="$1"
+  shift
+  try=1
+  for pause in 5 15 ''; do
+    if "$@"; then return 0; fi
+    [ -n "$pause" ] || return 1
+    printf '%s did not work (try %s of 3); trying again in %s s.\n' "$what" "$try" "$pause" >&2
+    sleep "$pause"
+    try=$((try + 1))
+  done
+}
+
+# Where GitHub sends gh's "latest" link: the newest release, with no API call, so no API limit.
+gh_latest() {
+  if command -v curl >/dev/null 2>&1; then
+    curl --fail --silent --show-error --head --output /dev/null --write-out '%{redirect_url}' https://github.com/cli/cli/releases/latest
+  else
+    wget --max-redirect=0 --server-response --spider https://github.com/cli/cli/releases/latest 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tr -d '\r' | grep .
+  fi
+}
+
+# --- Time limits ------------------------------------------------------------------------------------------------
+# Every tool call stops at a stated limit, naming itself, its limit and what was still running, and nothing it started
+# is left running (shyden-labs/hands-on#198, as install.ps1 does for #196). The call runs in the foreground, as it
+# would without a limit, so the terminal, its input and Ctrl+C are unchanged; a watcher stops it past its limit.
+STOPPED_NEXT='Run this again. If it stops here again, please report it at the link above.'
+
+# The process ids whose parent is $1: Linux's /proc, or ps where there is none (a Mac).
+children() {
+  if [ -d /proc/1 ]; then
+    for stat in /proc/[0-9]*/stat; do
+      rest="$(sed 's/.*) //' "$stat" 2>/dev/null)" || continue
+      rest="${rest#* }"
+      if [ "${rest%% *}" = "$1" ]; then
+        stat="${stat#/proc/}"
+        printf '%s\n' "${stat%/stat}"
+      fi
+    done
+  else
+    ps -A -o pid= -o ppid= | while read -r pid parent; do
+      if [ "$parent" = "$1" ]; then printf '%s\n' "$pid"; fi
+    done
+  fi
+}
+
+# A process and everything it started.
+tree() {
+  printf '%s\n' "$1"
+  for child in $(children "$1"); do tree "$child"; done
+}
+
+# A process's program name.
+name_of() {
+  if [ -r "/proc/$1/comm" ]; then name="$(cat "/proc/$1/comm")" || name=''; else name="$(ps -o comm= -p "$1")" || name=''; fi
+  printf '%s\n' "${name##*/}"
+}
+
+# limited '<name>' <seconds> <command> [arguments]: runs the command, stopped past the limit.
+limited() {
+  call_name="$1"
+  call_limit="$2"
+  shift 2
+  pidfile="$(mktemp "$work/call.XXXXXX")"
+  (
+    sleep "$call_limit"
+    call="$(cat "$pidfile")" || exit 0
+    if [ -n "$call" ] && kill -0 "$call" 2>/dev/null; then
+      pids="$(tree "$call")"
+      names=''
+      for pid in $pids; do names="${names:+$names, }$(name_of "$pid")"; done
+      printf '%s did not finish within %s s, so it was stopped. Still running: %s.\n' "$call_name" "$call_limit" "$names" >"$work/stopped"
+      # shellcheck disable=SC2086 # one process id a word
+      kill -TERM $pids 2>/dev/null || :
+      sleep 1
+      # shellcheck disable=SC2086
+      kill -KILL $pids 2>/dev/null || :
+    fi
+  ) >/dev/null 2>&1 &
+  watcher=$!
+  code=0
+  # The call keeps the process id that wrote itself down, so the watcher stops the call itself.
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  sh -c 'printf "%s\n" "$$" >"$1"; shift; exec "$@"' limited "$pidfile" "$@" || code=$?
+  # shellcheck disable=SC2046 # one process id a word
+  kill $(tree "$watcher") 2>/dev/null || :
+  rm -f "$pidfile"
+  if [ -s "$work/stopped" ]; then
+    # Inside $( ) only the install itself can say it and stop: it is told to.
+    kill -TERM $$ 2>/dev/null || :
+    fail '' ''
+  fi
+  return "$code"
+}
+trap 'fail "" ""' TERM
+
 download() {
+  again "The download of $1" fetch "$@"
+}
+
+fetch() {
   url="$1"
   into="$2"
   if command -v curl >/dev/null 2>&1; then
@@ -206,11 +391,7 @@ if [ -x "$TOOLS/gh/bin/gh" ]; then
   say 'gh is already installed.'
 else
   # The newest release, from where GitHub sends its "latest" link; no API call, so no API limit.
-  if command -v curl >/dev/null 2>&1; then
-    latest="$(curl --fail --silent --show-error --head --output /dev/null --write-out '%{redirect_url}' https://github.com/cli/cli/releases/latest)" || latest=''
-  else
-    latest="$(wget --max-redirect=0 --server-response --spider https://github.com/cli/cli/releases/latest 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tr -d '\r')" || latest=''
-  fi
+  latest="$(again "Finding gh's newest version" gh_latest)" || latest=''
   version="${latest##*/v}"
   case "$version" in
     [0-9]*.[0-9]*.[0-9]*) ;;
@@ -343,7 +524,11 @@ done
 PATH="$TOOLS/node/bin:$TOOLS/gh/bin:$PATH"
 export PATH
 if [ -n "$added" ]; then say 'New terminals will find Node and gh.'; else say 'New terminals already find Node and gh.'; fi
-say "Found: node $(node --version), npm $(npm --version), $(gh --version | head -n 1), $(git --version)."
+node_found="$(limited 'node --version' 60 node --version)"
+npm_found="$(limited 'npm --version' 60 npm --version)"
+gh_found="$(limited 'gh --version' 60 gh --version | head -n 1)"
+git_found="$(limited 'git --version' 60 git --version)"
+say "Found: node $node_found, npm $npm_found, $gh_found, $git_found."
 
 # The checks see the ending alone, over a stand-in copy (shyden-labs/hands-on#137).
 if [ "${HANDS_ON_ONLY:-}" = finish ]; then
@@ -362,17 +547,10 @@ if [ "${HANDS_ON_STOP_AT:-}" != copy ] && ! { : <"$TTY"; } 2>/dev/null; then
     'Open a terminal, paste the command there, and press Enter.'
 fi
 
-# Opens a page in the browser, where there is one; the page's address is shown too, for when there is none.
-open_page() {
-  case "$(uname -s)" in
-    Darwin) open "$1" >/dev/null 2>&1 || : ;;
-    *) if command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1 || :; fi ;;
-  esac
-}
 
 # --- 6. Signing in to GitHub ----------------------------------------------------------------------------------
 next 'Signing in to GitHub'
-if gh auth status >/dev/null 2>&1; then
+if limited 'gh auth status' 60 gh auth status >/dev/null 2>&1; then
   say 'You are already signed in to GitHub.'
 else
   say "GitHub's sign-in page opens in your browser. Sign in (or make a free account), type the one-time code shown"
@@ -383,7 +561,7 @@ else
     open_page https://github.com/login/device
     # With no input gh looks for the approval at once; from the terminal it would first wait for Enter, and miss an
     # approval made from the link (shyden-labs/hands-on#123). The workflow scope is the one its own question adds.
-    if gh auth login --hostname github.com --git-protocol https --web --scopes workflow </dev/null; then break; fi
+    if limited 'gh auth login' 900 gh auth login --hostname github.com --git-protocol https --web --scopes workflow </dev/null; then break; fi
     say ''
     say 'Signing in to GitHub did not finish.'
     # A yes or no question needs an answer: Enter alone asks again (shyden-labs/hands-on#140).
@@ -403,7 +581,7 @@ else
 fi
 # git uses that sign-in for GitHub (gh auth setup-git), even where git already has a password helper, which gh's own
 # login leaves alone: on a Mac that left the setup stuck at git's password prompt (shyden-labs/hands-on#86).
-gh auth setup-git --hostname github.com ||
+limited 'gh auth setup-git' 60 gh auth setup-git --hostname github.com ||
   fail 'git could not be set to use your GitHub sign-in.' "$AGAIN"
 
 if [ "${HANDS_ON_STOP_AT:-}" = copy ]; then
@@ -419,13 +597,13 @@ made=''
 if [ -d "$COPY/.git" ]; then
   say "Your copy is already in $COPY."
 else
-  account="$(gh api user --jq .login)" || fail 'your GitHub account could not be read.' "$AGAIN"
-  if gh repo view "$account/hands-on" >/dev/null 2>&1; then
+  account="$(limited 'gh api user' 60 gh api user --jq .login)" || fail 'your GitHub account could not be read.' "$AGAIN"
+  if limited 'gh repo view' 60 gh repo view "$account/hands-on" >/dev/null 2>&1; then
     say "Your account already has a hands-on repository: downloading it to $COPY."
-    gh repo clone "$account/hands-on" "$COPY" -- --quiet ||
+    limited 'gh repo clone' 600 gh repo clone "$account/hands-on" "$COPY" -- --quiet ||
       fail 'your copy could not be downloaded.' "$AGAIN"
   else
-    (cd "$HOME" && gh repo create hands-on --template "$TEMPLATE" --public --clone) ||
+    (cd "$HOME" && limited 'gh repo create' 600 gh repo create hands-on --template "$TEMPLATE" --public --clone) ||
       fail 'your copy could not be made on GitHub.' "$AGAIN"
     made=yes
   fi
@@ -437,12 +615,12 @@ fi
 bring_up() {
   newest="${HANDS_ON_NEWEST:-}"
   if [ -z "$newest" ]; then
-    want="$(gh release view --repo "$TEMPLATE" --json tagName --jq .tagName)" ||
+    want="$(limited 'gh release view' 60 gh release view --repo "$TEMPLATE" --json tagName --jq .tagName)" ||
       fail 'the newest version of Hands-On could not be found.' "$AGAIN"
     newest="$work/newest"
     # git's own lines (a note on the tag, advice on detached HEAD) show only when it fails, as its reason
     # (shyden-labs/hands-on#160).
-    out="$(git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$want" "https://github.com/$TEMPLATE.git" "$newest" 2>&1)" || {
+    out="$(limited 'git clone' 600 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$want" "https://github.com/$TEMPLATE.git" "$newest" 2>&1)" || {
       printf '%s\n' "$out"
       fail 'the newest version of Hands-On could not be downloaded.' "$AGAIN"
     }
@@ -450,7 +628,7 @@ bring_up() {
   # The update is committed as Hands-On, as the daily update is, so it needs no name set in git.
   HANDS_ON_DIR="$COPY" GIT_AUTHOR_NAME=Hands-On GIT_AUTHOR_EMAIL=hands-on@users.noreply.github.com \
     GIT_COMMITTER_NAME=Hands-On GIT_COMMITTER_EMAIL=hands-on@users.noreply.github.com \
-    node "$newest/follow.mjs" --install ||
+    limited 'the update' 1800 node "$newest/follow.mjs" --install ||
     fail 'your copy could not be brought up to the newest version.' 'Read the message just above, put that right, then run this again.'
 }
 [ -n "$made" ] || bring_up
@@ -465,8 +643,8 @@ fi
 next 'Setting up your copy (it asks a few questions)'
 cd "$COPY"
 # npm's own lines (what it added, a notice to upgrade it) show only when it fails, as its reason (shyden-labs/hands-on#88).
-out="$(npm ci --ignore-scripts --no-audit --no-fund --loglevel=error --no-update-notifier 2>&1)" || { printf '%s\n' "$out"; fail 'the parts Hands-On needs could not be installed.' "$AGAIN"; }
-npm run --silent --no-update-notifier setup <"$TTY" || fail 'the setup did not finish.' 'Read the message just above, put that right, then run this again.'
+out="$(limited 'npm ci' 900 npm ci --ignore-scripts --no-audit --no-fund --loglevel=error --no-update-notifier 2>&1)" || { printf '%s\n' "$out"; fail 'the parts Hands-On needs could not be installed.' "$AGAIN"; }
+limited 'the setup' 1800 npm run --silent --no-update-notifier setup <"$TTY" || fail 'the setup did not finish.' 'Read the message just above, put that right, then run this again.'
 
 # --- 9. Done --------------------------------------------------------------------------------------------------
 next 'Finished'
