@@ -67,6 +67,19 @@ export interface Tally {
   alternatives: number;
   keptMine: number;
   keptClaude: number;
+  /** Times a run of right answers reached the top combo, 10 in a row (shyden-labs/hands-on#41). */
+  topCombos: number;
+  /** Days with more right answers than any day before them (shyden-labs/hands-on#41). */
+  bests: number;
+  /** The most projects with a right answer in one day, and in one week from Monday to Sunday (shyden-labs/hands-on#40). */
+  projDay: number;
+  projWeek: number;
+  /** Days with right answers in two or more projects; the most switches between projects in a day; the most days one
+   * project has had a right answer on; and the projects with 10 right answers (shyden-labs/hands-on#55). */
+  multiDays: number;
+  switches: number;
+  keptGoing: number;
+  solid: number;
   actions: number;
   languages: number;
   projects: number;

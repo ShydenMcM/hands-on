@@ -76,6 +76,36 @@ try {
     if ($bad.Code -eq 0) { Exit-Proof 'a download with the wrong checksum was accepted' }
     if ($bad.Text -notmatch 'did not match') { Exit-Proof "the wrong checksum was not named: $($bad.Text)" }
     if (Test-Path (Join-Path $HOME '.hands-on\node\node.exe')) { Exit-Proof 'the bad download was left installed' }
+    # A checksum that does not match is never tried again (shyden-labs/hands-on#205).
+    if ($bad.Text.Contains('trying again')) { Exit-Proof "a download with the wrong checksum was tried again: $($bad.Text)" }
+    # A download that fails for a moment is tried again, a pause apart, naming each failure (shyden-labs/hands-on#205): a
+    # second local server refuses the first two requests, then answers from the same mirror.
+    $flakyPy = Join-Path $env:RUNNER_TEMP 'flaky.py'
+    Set-Content $flakyPy @'
+import functools, http.server, sys
+left = [2]
+class Flaky(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if left[0] > 0:
+            left[0] -= 1
+            self.send_error(503, 'stand-in: busy')
+            return
+        super().do_GET()
+http.server.ThreadingHTTPServer(('127.0.0.1', 8001), functools.partial(Flaky, directory=sys.argv[1])).serve_forever()
+'@
+    $flaky = Start-Process $python -ArgumentList $flakyPy, $served -PassThru -WindowStyle Hidden
+    $ready = (Get-Date).AddSeconds(30)
+    while (-not (Test-NetConnection 127.0.0.1 -Port 8001 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+        if ((Get-Date) -gt $ready) { Exit-Proof 'the flaky local server did not start listening on port 8001 within 30 s' }
+    }
+    $env:HANDS_ON_NODE_DIST = 'http://127.0.0.1:8001/mirror'
+    $again = Invoke-Pasted 'again'
+    Remove-Item Env:HANDS_ON_NODE_DIST
+    Stop-Process -Id $flaky.Id -Force
+    if ($again.Code -eq 0) { Exit-Proof "the flaky download run carried on past a bad checksum: $($again.Text)" }
+    foreach ($want in 'trying again in 5 s', 'trying again in 15 s', 'did not match') {
+        if (-not $again.Text.Contains($want)) { Exit-Proof "a download that failed for a moment did not show $($want): $($again.Text)" }
+    }
 
     # The install names its version, and its bug link sends it with the system (shyden-labs/hands-on#156). Taken from
     # the repository it is no release; stamped as the release workflow stamps it (with Git's own sh), it names that release.
@@ -122,6 +152,28 @@ try {
     $again = Invoke-Pasted 'again'
     if ($again.Code -ne 0) { Exit-Proof "the second run failed: $($again.Text)" }
     if ($again.Text -notmatch 'already') { Exit-Proof "the second run did the work again: $($again.Text)" }
+
+    # A tool that never answers stops the install at its stated limit, naming the call, the limit and what was still
+    # running, and is not left running (shyden-labs/hands-on#196: one run sat at the tool check until this test's 240 s
+    # limit). The stand-in is a real program that only waits, put where the installed git is.
+    $git = Join-Path $HOME '.hands-on\git\cmd\git.exe'
+    $kept = Join-Path $env:RUNNER_TEMP 'git.exe'
+    Move-Item $git $kept
+    # Windows PowerShell 5.1 can still build a program (PowerShell 7's Add-Type builds libraries only).
+    & powershell.exe -NoProfile -Command "Add-Type -OutputType ConsoleApplication -OutputAssembly '$git' -TypeDefinition 'public static class Waits { public static void Main() { System.Threading.Thread.Sleep(600000); } }'"
+    if (-not (Test-Path $git)) { Exit-Proof 'the stand-in git that never answers could not be built' }
+    $began = Get-Date
+    $hung = Invoke-Pasted 'hung'
+    $took = ((Get-Date) - $began).TotalSeconds
+    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $git })
+    $left | ForEach-Object { & taskkill.exe /T /F /PID $_.ProcessId | Out-Null }
+    Remove-Item $git
+    Move-Item $kept $git
+    if ($hung.Code -eq 0) { Exit-Proof "the install carried on past a git that never answers: $($hung.Text)" }
+    if (-not $hung.Text.Contains('git --version did not finish within 60 s, so it was stopped.')) { Exit-Proof "the call and its limit were not named: $($hung.Text)" }
+    if (-not $hung.Text.Contains('Still running: git.exe')) { Exit-Proof "what was still running was not named: $($hung.Text)" }
+    if ($took -gt 120) { Exit-Proof "the stop took $([int]$took) s, not about 60 s" }
+    if ($left.Count -gt 0) { Exit-Proof "the git that never answers was left running ($($left.Count) of it)" }
     # Already signed in (the checks pass the job's token, as no one can type a code here), git then uses gh's sign-in for
     # GitHub (shyden-labs/hands-on#86): an install that left git without it stopped at git's own password prompt.
     if (-not $env:GH_TOKEN) { Exit-Proof "GH_TOKEN is not set: the workflow passes the job's token" }
@@ -143,6 +195,12 @@ try {
     $tried = Join-Path $env:RUNNER_TEMP 'tried'
     $never = Join-Path $env:RUNNER_TEMP 'never'
     $nopages = Join-Path $env:RUNNER_TEMP 'no-pages'
+    $localpage = Join-Path $env:RUNNER_TEMP 'local-page'
+    # Where the install writes each page it opens, as a CI runner has no browser to open (shyden-labs/hands-on#168).
+    $openedlog = Join-Path $env:RUNNER_TEMP 'opened.log'
+    $env:HANDS_ON_OPEN_LOG = $openedlog
+    # A page GitHub has not published is looked at once, not waited for.
+    $env:HANDS_ON_PAGE_WAIT = '0'
     $fake = Join-Path $env:RUNNER_TEMP 'fake-gh.py'
     Set-Content $fake @"
 import os, subprocess, sys
@@ -155,7 +213,12 @@ if args[:2] == ['auth', 'setup-git']:
 if args[:2] == ['api', 'repos/{owner}/{repo}/pages']:
     if os.path.exists(r'$nopages'):
         sys.exit(1)
-    print('https://friend.github.io/hands-on/')
+    # With the local-page file, the test's own local server stands for a page GitHub has published (shyden-labs/hands-on#168).
+    print('http://127.0.0.1:8000/' if os.path.exists(r'$localpage') else 'https://friend.github.io/hands-on/')
+    sys.exit(0)
+# The copy's own address, opened at the finish (shyden-labs/hands-on#168); the exact line, measured on the real gh.
+if ' '.join(args) == 'repo view --json url --jq .url':
+    print('https://github.com/friend/hands-on')
     sys.exit(0)
 if args[:2] == ['auth', 'login']:
     # What gh reads: the friend's typing makes it wait for Enter; nothing makes it look for the approval at once.
@@ -206,14 +269,50 @@ sys.exit(subprocess.call([r'$real'] + args))
     Copy-Item -Recurse (Join-Path $root 'game'), (Join-Path $root 'start.mjs') $copy
     Set-Content (Join-Path $copy 'choices.json') '{"ai":"claude-code"}'
     $env:HANDS_ON_ONLY = 'finish'
+    # A page GitHub has not published within the wait (friend.github.io never answers here): no success screen; it says
+    # so, gives the address and what to do, and ends in failure (shyden-labs/hands-on#189; Shyden, 2026-12-13).
     $finish = Invoke-Pasted 'finish'
-    if ($finish.Code -ne 0) { Exit-Proof "the ending failed: $($finish.Text)" }
-    foreach ($want in '+=====', "YOU'RE ALL SET!", 'Keep working on your own projects as normal', '       claude',
-        '       https://friend.github.io/hands-on/', "you're on your way!", 'https://github.com/shyden-labs/hands-on/issues/new?template=bug.yml') {
-        if (-not $finish.Text.Contains($want)) { Exit-Proof "the ending does not show $($want): $($finish.Text)" }
+    if ($finish.Code -eq 0) { Exit-Proof "a page not yet published ended in success: $($finish.Text)" }
+    if ($finish.Text.Contains("YOU'RE ALL SET!")) { Exit-Proof "a page not yet published showed the success screen: $($finish.Text)" }
+    foreach ($want in 'not published yet', 'https://friend.github.io/hands-on/', 'Settings, Pages') {
+        if (-not $finish.Text.Contains($want)) { Exit-Proof "a page not yet published did not show $($want): $($finish.Text)" }
     }
-    $lines = $finish.Text -split "\r?\n"
-    $top = [array]::IndexOf($lines, ($lines | Where-Object { $_ -match '\+=====' } | Select-Object -First 1))
+    if (-not (Get-Content $openedlog -Raw).Contains('https://github.com/friend/hands-on')) { Exit-Proof "the repository was not opened: $(Get-Content $openedlog -Raw)" }
+    # A page that answers is opened, and only then the fireworks finish (shyden-labs/hands-on#168; Shyden, 2026-12-13,
+    # design 4), in bold white on green.
+    Set-Content $localpage ''
+    $live = Invoke-Pasted 'live'
+    Remove-Item $localpage
+    if ($live.Code -ne 0) { Exit-Proof "the ending failed with a live page: $($live.Text)" }
+    foreach ($want in '*   .    +    *    .   *    +   .    *   .   +    *', "YOU'RE ALL SET!", 'Hands-On is ready.',
+        'Keep working on your own projects as normal', '       claude', '       http://127.0.0.1:8000/',
+        'https://github.com/shyden-labs/hands-on/issues/new?template=bug.yml',
+        'Updates come by themselves once a day (on by default).', 'In your hands-on folder, run:',
+        '       gh workflow run follow-releases       (update now)',
+        '       gh workflow disable follow-releases   (turn updates off)',
+        '       gh workflow enable follow-releases    (turn them on again)',
+        'Or use the Actions tab of your hands-on repository on GitHub.',
+        'https://github.com/shyden-labs/hands-on/blob/main/docs/using.md') {
+        if (-not $live.Text.Contains($want)) { Exit-Proof "the ending does not show $($want): $($live.Text)" }
+    }
+    if (-not $live.Text.Contains("$([char]27)[1;97;42m")) { Exit-Proof "the ending is not in bold white on green: $($live.Text)" }
+    if (-not (Get-Content $openedlog -Raw).Contains('http://127.0.0.1:8000/')) { Exit-Proof "the page was not opened: $(Get-Content $openedlog -Raw)" }
+    # The success screen comes last (shyden-labs/hands-on#189): the page published and opened first; after the fireworks
+    # only carry on as normal and the command that starts the AI, then the pre-release line and bug link.
+    $opened = $live.Text.IndexOf('Opening your repository and your page in your browser.')
+    $banner = $live.Text.IndexOf("YOU'RE ALL SET!")
+    if ($opened -lt 0 -or $opened -gt $banner) { Exit-Proof "the page was not opened before the success screen: $($live.Text)" }
+    $after = $live.Text.Substring($banner)
+    foreach ($gone in '127.0.0.1:8000', 'Opening your', 'Your repository on GitHub', 'Updates come', 'gh workflow', 'docs/using.md') {
+        if ($after.Contains($gone)) { Exit-Proof "after the success screen it still shows $($gone): $after" }
+    }
+    foreach ($want in 'Keep working on your own projects as normal', '       claude', 'issues/new?template=bug.yml') {
+        if (-not $after.Contains($want)) { Exit-Proof "after the success screen it does not show $($want): $after" }
+    }
+    if ($after.IndexOf('       claude') -gt $after.IndexOf('issues/new?template=bug.yml')) { Exit-Proof "the bug link does not come last: $after" }
+    # Widths are counted without the colour codes, which take no room on the screen.
+    $lines = ($live.Text -replace "$([char]27)\[[0-9;]*m", '') -split "\r?\n"
+    $top = [array]::IndexOf($lines, ($lines | Where-Object { $_.Contains('*   .    +') } | Select-Object -First 1))
     $ending = $lines[$top..($lines.Count - 1)]
     $wide = @($ending | Where-Object { $_.Length -gt 80 })
     if ($wide.Count) { Exit-Proof "a line of the ending is wider than 80 columns: $($wide -join ' | ')" }
@@ -223,7 +322,7 @@ sys.exit(subprocess.call([r'$real'] + args))
     $nopage = Invoke-Pasted 'nopage'
     if ($nopage.Code -ne 0) { Exit-Proof "the ending failed without the page: $($nopage.Text)" }
     if (-not $nopage.Text.Contains('Settings, Pages')) { Exit-Proof "without the page's address it did not say where to find it: $($nopage.Text)" }
-    Remove-Item Env:HANDS_ON_ONLY
+    Remove-Item Env:HANDS_ON_ONLY, Env:HANDS_ON_OPEN_LOG, Env:HANDS_ON_PAGE_WAIT
     Remove-Item -Recurse -Force $copy, $nopages
 
     # A copy made earlier is brought up to the newest release before its setup runs (shyden-labs/hands-on#138). Its
@@ -310,7 +409,7 @@ class Gh {
     $env:HANDS_ON_NEWEST = $root
     $brought = Invoke-Pasted 'brought'
     if ($brought.Code -ne 0) { Exit-Proof "the install over an older copy failed: $($brought.Text)" }
-    foreach ($want in 'Your copy is on v0.1.0; the newest is v0.4.0. Updating it first.', "Waiting for your copy's checks",
+    foreach ($want in 'Your copy is on v0.1.0; the newest is v0.4.0. Updating it first.', "Waiting for your copy's checks", 'Watch them at https://github.com/friend/hands-on/pull/1/checks',
         'Your copy is now on v0.4.0.', 'Stopped before setting up your copy, as asked.') {
         if (-not $brought.Text.Contains($want)) { Exit-Proof "the install over an older copy did not say $($want): $($brought.Text)" }
     }
@@ -318,6 +417,10 @@ class Gh {
     $last = & git -C $copy log -1 --format=%s
     if ($last -ne 'chore: update to v0.4.0 (Refs shyden-labs/hands-on#66)') { Exit-Proof "the copy's main is not the update: $last" }
     if ((& git -C $copy rev-parse --abbrev-ref HEAD) -ne 'main') { Exit-Proof 'the copy was left off its main' }
+    # Only Hands-On's own lines, and no update branch left behind once it merged (shyden-labs/hands-on#209).
+    if ($brought.Text -match "(?m)^(Switched to|From |To |remote:| \* (tag|\[new branch\])|Already on|Your branch)") { Exit-Proof "the update printed git's own lines: $($brought.Text)" }
+    $left = & git -C $copy branch --list 'update/*'
+    if ($left) { Exit-Proof "the merged update's branch was left in the copy: $left" }
     if (-not (Test-Path (Join-Path $copy 'setup.mjs'))) { Exit-Proof "the copy does not hold the newest release's files" }
     if ((Get-Content (Join-Path $copy '.github\dependabot.yml') -Raw) -notmatch 'open-pull-requests-limit: 0') { Exit-Proof "the copy's Dependabot version updates were not kept off" }
     if ((Get-Content (Join-Path $copy 'choices.json') -Raw).Trim() -ne '{"ai":"claude-code"}') { Exit-Proof "the player's settings were not kept" }

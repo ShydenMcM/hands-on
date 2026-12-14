@@ -92,6 +92,20 @@ const DAILY: Record<Opening, (version: string) => string> = {
   closed: (version) => `The update to ${version} was closed without merging, so it is left alone. npm run update takes it by hand.`,
 };
 
+/**
+ * Says why the update check failed, and gives back false. On GitHub Actions the line is an error annotation, shown at the
+ * top of the run GitHub emails the owner about (shyden-labs/hands-on#183).
+ */
+function failed(say: Tools['say'], env: Record<string, string | undefined>, line: string): false {
+  if (env['GITHUB_ACTIONS'] === 'true') {
+    const escaped = line.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+    say(`::error title=Update check failed::${escaped}`);
+  } else {
+    say(line);
+  }
+  return false;
+}
+
 /** Looks for a newer release and opens its update. Returns whether it worked. */
 export function follow(tools: Tools & { env: Record<string, string | undefined> }): boolean {
   const { say, run, env } = tools;
@@ -101,8 +115,11 @@ export function follow(tools: Tools & { env: Record<string, string | undefined> 
       return true;
     }
     if (!env['HANDS_ON_UPDATE_TOKEN']) {
-      say('The secret HANDS_ON_UPDATE_TOKEN is missing or empty, so no update can be opened. Run npm run setup in your copy to make it.');
-      return false;
+      return failed(
+        say,
+        env,
+        'The secret HANDS_ON_UPDATE_TOKEN is missing or empty, so no update can be opened. Run npm run setup in your copy to make it.',
+      );
     }
     const version = liveVersion(run);
     const mine = copyVersion(run);
@@ -113,8 +130,16 @@ export function follow(tools: Tools & { env: Record<string, string | undefined> 
     say(DAILY[openUpdate(tools, version, () => ['--auto', '--squash']).opening](version));
     return true;
   } catch (error) {
-    say((error as Error).message.trim());
-    return false;
+    const message = (error as Error).message;
+    if (/HTTP 401\b/.test(message)) {
+      return failed(
+        say,
+        env,
+        'GitHub refused the secret HANDS_ON_UPDATE_TOKEN: its token was deleted, revoked or has expired, so no update can be opened. ' +
+          'In your copy, run npm run setup -- --new-token to save a new one.',
+      );
+    }
+    return failed(say, env, message.trim());
   }
 }
 
@@ -149,11 +174,99 @@ const branchOf = (run: Tools['run']) => run('git', ['rev-parse', '--abbrev-ref',
 const POLL_SECONDS = 10;
 const WAIT_SECONDS = 15 * 60;
 
+/** One of a pull request's checks, as gh pr view --json statusCheckRollup gives it (measured 2026-12-13, shyden-labs/hands-on#173). */
+type Check =
+  | { __typename: 'CheckRun'; name: string; status: string; conclusion: string }
+  | { __typename: 'StatusContext'; context: string; state: string };
+
+/** A check run is done once COMPLETED; a commit status once it is no longer PENDING or EXPECTED (GitHub's StatusState). */
+const isDone = (check: Check) =>
+  check.__typename === 'CheckRun' ? check.status === 'COMPLETED' : !['PENDING', 'EXPECTED'].includes(check.state);
+
+/** A failed check means the update can never merge by itself. NEUTRAL and SKIPPED pass, as GitHub's required checks allow them. */
+const isFailed = (check: Check) =>
+  check.__typename === 'CheckRun'
+    ? ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(check.conclusion)
+    : ['FAILURE', 'ERROR'].includes(check.state);
+
+/** "50 s", "1 min", "1 min 10 s". */
+function duration(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  if (minutes === 0) return `${rest} s`;
+  return rest === 0 ? `${minutes} min` : `${minutes} min ${rest} s`;
+}
+
+/** The update's checks as they stand. */
+function checksOf(run: InstallTools['run'], number: number): Check[] {
+  return (JSON.parse(run('gh', ['pr', 'view', String(number), '--json', 'statusCheckRollup'])) as { statusCheckRollup: Check[] })
+    .statusCheckRollup;
+}
+
+/** How far the update's checks are, so a long wait never looks like a stall (shyden-labs/hands-on#173). */
+function progress(checks: Check[], seconds: number): string {
+  const waited = `${duration(seconds)} waited.`;
+  if (checks.length === 0) return `Checks: none started yet, ${waited}`;
+  const done = checks.filter(isDone).length;
+  const percent = Math.floor((done / checks.length) * 100);
+  return `Checks: ${done} of ${checks.length} done (${percent}%), ${waited}`;
+}
+
 const closed = (url: string) => `Your copy's update was closed without merging: ${url}. Reopen it, and run this again once it has merged.`;
+
+/** The names of the update's failed checks, joined, or '' when none has failed. */
+const failedNames = (checks: Check[]) =>
+  checks
+    .filter(isFailed)
+    .map((check) => (check.__typename === 'CheckRun' ? check.name : check.context))
+    .join(', ');
+
+/** Waits for the update to merge, saying how far its checks are. Returns whether it merged. */
+function waitForMerge({ say, run, env, wait }: InstallTools, number: number, url: (number: number) => string): boolean {
+  const looks = Math.ceil((Number(env['HANDS_ON_UPDATE_WAIT']) || WAIT_SECONDS) / POLL_SECONDS);
+  for (let look = 0; ; look += 1) {
+    const state = run('gh', ['pr', 'view', String(number), '--json', 'state', '--jq', '.state']).trim();
+    if (state === 'MERGED') return true;
+    if (state === 'CLOSED') {
+      say(closed(url(number)));
+      return false;
+    }
+    if (look === looks) {
+      say(`Your copy's update has not merged yet: ${url(number)} shows which check is failing. Once it has merged, run this again.`);
+      return false;
+    }
+    if (look === 0) {
+      say(`Waiting for your copy's checks before updating it (this takes a few minutes). Watch them at ${url(number)}/checks`);
+    } else {
+      const checks = checksOf(run, number);
+      const names = failedNames(checks);
+      if (names) {
+        say(
+          `Your copy's update cannot merge, as these checks failed: ${names}. See ${url(number)}/checks, and once it has merged, run this again.`,
+        );
+        return false;
+      }
+      say(progress(checks, look * POLL_SECONDS));
+    }
+    wait(POLL_SECONDS);
+  }
+}
+
+/**
+ * Deletes the merged update's branch from the copy. Squash-merged, so git does not see it as merged: it goes by name, as
+ * GitHub deleted its own copy (shyden-labs/hands-on#209). A branch already gone changes nothing.
+ */
+function dropBranch(run: InstallTools['run'], branch: string): void {
+  try {
+    run('git', ['branch', '-D', branch]);
+  } catch {
+    // Nothing to clean up.
+  }
+}
 
 /** Brings a copy made earlier up to the newest release, by its own update pull request. Returns whether it is. */
 export function bringUp(tools: InstallTools): boolean {
-  const { say, run, env, wait } = tools;
+  const { say, run } = tools;
   try {
     if (isOriginal(run)) {
       say('This is the original, not a copy of it.');
@@ -189,22 +302,9 @@ export function bringUp(tools: InstallTools): boolean {
     if (opening === 'open') setToMerge(run, number, pushedHead(run, branch), merge);
     // Back on main at once, so a run that stops while it waits leaves the copy as it found it.
     run('git', ['switch', 'main']);
-    const looks = Math.ceil((Number(env['HANDS_ON_UPDATE_WAIT']) || WAIT_SECONDS) / POLL_SECONDS);
-    for (let look = 0; ; look += 1) {
-      const state = run('gh', ['pr', 'view', String(number), '--json', 'state', '--jq', '.state']).trim();
-      if (state === 'MERGED') break;
-      if (state === 'CLOSED') {
-        say(closed(url(number)));
-        return false;
-      }
-      if (look === looks) {
-        say(`Your copy's update has not merged yet: ${url(number)} shows which check is failing. Once it has merged, run this again.`);
-        return false;
-      }
-      if (look === 0) say("Waiting for your copy's checks before updating it (this takes a few minutes).");
-      wait(POLL_SECONDS);
-    }
+    if (!waitForMerge(tools, number, url)) return false;
     run('git', ['pull', '--ff-only']);
+    dropBranch(run, branch);
     say(`Your copy is now on ${version}.`);
     return true;
   } catch (error) {
@@ -214,6 +314,29 @@ export function bringUp(tools: InstallTools): boolean {
     } catch {
       // The reason that matters is the step that failed, said below.
     }
+    say((error as Error).message.trim());
+    return false;
+  }
+}
+
+/** npm run update: the install's own update by pull request, then this computer's copy refreshed (shyden-labs/hands-on#142). */
+export function updateByHand(tools: InstallTools): boolean {
+  const { say, run } = tools;
+  try {
+    if (isOriginal(run)) {
+      say('This is the original, not a copy of it.');
+      return false;
+    }
+    const main = () => run('git', ['rev-parse', 'refs/heads/main']).trim();
+    const before = main();
+    // The same update the install makes: a set-up copy's main takes it only by pull request.
+    if (!bringUp(tools)) return false;
+    if (main() === before) return true;
+    run('npm', ['ci']);
+    run('node', ['record.mjs', '--publish']);
+    say('Your results, picture and settings are as they were.');
+    return true;
+  } catch (error) {
     say((error as Error).message.trim());
     return false;
   }
