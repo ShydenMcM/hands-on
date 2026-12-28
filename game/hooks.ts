@@ -1,9 +1,13 @@
 // The hooks that make an AI coding tool keep to Hands-On, starting with Claude Code (shyden-labs/hands-on#30).
 // Each takes the machine as plain functions, so the script that runs them (hooks/claude-code.mjs) stays thin.
 
+import type { Mode } from './types.ts';
+
 /** Where the session's mode is saved for the other hooks, under the player's home: `auto`, `partial` or `full`. */
 export const MODE_FILE = '.hands-on/mode';
-const MODES = new Set(['auto', 'partial', 'full']);
+const MODES = new Set<string>(['auto', 'partial', 'full'] satisfies Mode[]);
+/** Where a Claude Code session's own mode is, under the player's home, for a player who runs several at once. */
+const SESSION_MODES = '.claude/run/hands-on';
 
 /** The player's machine, as the hooks see it. `read` gives '' for a file that is not there. */
 export interface Machine {
@@ -12,6 +16,20 @@ export interface Machine {
   read: (path: string) => string;
   save: (path: string, text: string) => void;
   remove: (path: string) => void;
+}
+
+/** Whether a word names a mode. */
+export function isMode(word: unknown): word is Mode {
+  return typeof word === 'string' && MODES.has(word);
+}
+
+/**
+ * The mode of the session recording a result (shyden-labs/hands-on#41): the session's own, else the last one saved, else
+ * fully auto, as the skill says. `session` is Claude Code's id for it, or '' in any other tool.
+ */
+export function modeNow({ home, session, read }: Pick<Machine, 'home' | 'read'> & { session: string }): Mode {
+  const own = /^[\w-]+$/.test(session) ? read(`${home}/${SESSION_MODES}/${session}`).trim() : '';
+  return [own, read(`${home}/${MODE_FILE}`).trim()].find(isMode) ?? 'auto';
 }
 
 interface Choices {
@@ -70,32 +88,43 @@ export function alertOutput(
   };
 }
 
-type Handler = { type: string; command: string };
+type Handler = { type: string; command: string; timeout?: number };
 type Group = { matcher?: string; hooks: Handler[] };
-interface Settings {
+/** A settings file holding hooks, in the shape Claude Code and Codex share. */
+export interface HooksFile {
   hooks?: Record<string, Group[]>;
+}
+interface Settings extends HooksFile {
   preferredNotifChannel?: string;
+}
+
+/** Adds a group of hooks to each event, keeping those already there; one whose command is there already is left out. */
+export function addHooks(file: HooksFile, groups: Record<string, Group>): void {
+  const hooks = (file.hooks ??= {});
+  for (const [event, group] of Object.entries(groups)) {
+    const there = (hooks[event] ??= []);
+    const command = group.hooks[0]?.command;
+    if (!there.some((g) => g.hooks.some((h) => h.command === command))) there.push(group);
+  }
 }
 
 /**
  * Adds the Hands-On hooks to Claude Code's settings for every project, keeping everything already there, and turns
  * off Claude Code's own alerts: a hook cannot stop them, so the Hands-On hook alone decides when the player hears one.
+ * Gives what to tell the player.
  */
-export function installClaudeCode({ root, home, read, save }: Pick<Machine, 'root' | 'home' | 'read' | 'save'>): void {
+export function installClaudeCode({ root, home, read, save }: Pick<Machine, 'root' | 'home' | 'read' | 'save'>): string[] {
   const path = `${home}/.claude/settings.json`;
   const before = read(path);
   const settings = (before ? JSON.parse(before) : {}) as Settings;
-  const hooks = (settings.hooks ??= {});
-  const ours = (event: string, group: Group) => {
-    const groups = (hooks[event] ??= []);
-    const command = group.hooks[0]?.command;
-    if (!groups.some((g) => g.hooks.some((h) => h.command === command))) groups.push(group);
-  };
   const script = (what: string) => [{ type: 'command', command: `node "${root}/hooks/claude-code.mjs" ${what}` }];
-  ours('SessionStart', { matcher: 'startup|clear', hooks: script('session-start') });
-  ours('Notification', { hooks: script('notify') });
+  addHooks(settings, {
+    SessionStart: { matcher: 'startup|clear', hooks: script('session-start') },
+    Notification: { hooks: script('notify') },
+  });
   settings.preferredNotifChannel = 'notifications_disabled';
   save(path, `${JSON.stringify(settings, null, 2)}\n`);
+  return ["Claude Code's own alerts are off: Hands-On alerts you when your choices allow it."];
 }
 
 /** The message in the event Claude Code sends a notification hook on stdin, or a plain line when it has none. */

@@ -174,6 +174,36 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 8001), functools.partial(Flaky, di
     if (-not $hung.Text.Contains('Still running: git.exe')) { Exit-Proof "what was still running was not named: $($hung.Text)" }
     if ($took -gt 120) { Exit-Proof "the stop took $([int]$took) s, not about 60 s" }
     if ($left.Count -gt 0) { Exit-Proof "the git that never answers was left running ($($left.Count) of it)" }
+    # A download whose connection stops sending stops the install, naming the download, instead of waiting for ever
+    # (shyden-labs/hands-on#267): the Node download points at a server that takes the connection and never answers, and
+    # the installed Node is moved aside so the install downloads it again.
+    $silentPy = Join-Path $env:RUNNER_TEMP 'silent.py'
+    Set-Content $silentPy @'
+import socket
+server = socket.create_server(('127.0.0.1', 8002))
+held = []
+while True:
+    held.append(server.accept())
+'@
+    $silent = Start-Process $python -ArgumentList $silentPy -PassThru -WindowStyle Hidden
+    $ready = (Get-Date).AddSeconds(30)
+    while (-not (Test-NetConnection 127.0.0.1 -Port 8002 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+        if ((Get-Date) -gt $ready) { Exit-Proof 'the server that never answers did not start listening on port 8002 within 30 s' }
+    }
+    $node = Join-Path $HOME '.hands-on\node'
+    $keptNode = Join-Path $env:RUNNER_TEMP 'node-kept'
+    Move-Item $node $keptNode
+    $env:HANDS_ON_NODE_DIST = 'http://127.0.0.1:8002'
+    $began = Get-Date
+    $stalled = Invoke-Pasted 'stalled'
+    $took = ((Get-Date) - $began).TotalSeconds
+    Remove-Item Env:HANDS_ON_NODE_DIST
+    Stop-Process -Id $silent.Id -Force
+    if (Test-Path $node) { Remove-Item -Recurse -Force $node }
+    Move-Item $keptNode $node
+    if ($stalled.Code -eq 0) { Exit-Proof "the install carried on past a download that never arrived: $($stalled.Text)" }
+    if (-not $stalled.Text.Contains('The download of http://127.0.0.1:8002/')) { Exit-Proof "the download that stopped was not named: $($stalled.Text)" }
+    if ($took -gt 200) { Exit-Proof "the stop took $([int]$took) s, not about 2 minutes (3 tries of 30 s, 20 s apart)" }
     # Already signed in (the checks pass the job's token, as no one can type a code here), git then uses gh's sign-in for
     # GitHub (shyden-labs/hands-on#86): an install that left git without it stopped at git's own password prompt.
     if (-not $env:GH_TOKEN) { Exit-Proof "GH_TOKEN is not set: the workflow passes the job's token" }
@@ -183,6 +213,28 @@ http.server.ThreadingHTTPServer(('127.0.0.1', 8001), functools.partial(Flaky, di
     if ($signed.Text -notmatch 'Stopped before making your copy') { Exit-Proof "it did not stop after signing in: $($signed.Text)" }
     $helper = (& git config --global --get-all credential.https://github.com.helper) -join ' '
     if ($helper -notmatch "gh(\.exe)?'? auth git-credential") { Exit-Proof "git does not use gh's sign-in for GitHub: $helper" }
+
+    # gh fails the same way for a sign-in GitHub refuses and for no answer in its 30 s, and the install read both as
+    # signed out (shyden-labs/hands-on#294). The real gh asks GitHub through a server that never answers.
+    $silent = Start-Process $python -ArgumentList $silentPy -PassThru -WindowStyle Hidden
+    $ready = (Get-Date).AddSeconds(30)
+    while (-not (Test-NetConnection 127.0.0.1 -Port 8002 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+        if ((Get-Date) -gt $ready) { Exit-Proof 'the server that never answers did not start again on port 8002 within 30 s' }
+    }
+    $env:HTTPS_PROXY = 'http://127.0.0.1:8002'
+    $slow = Invoke-Pasted 'slow'
+    Remove-Item Env:HTTPS_PROXY
+    Stop-Process -Id $silent.Id -Force
+    if ($slow.Code -ne 0) { Exit-Proof "no answer from GitHub stopped a signed-in install: $($slow.Text)" }
+    if (-not $slow.Text.Contains('GitHub did not answer in time')) { Exit-Proof "it did not say GitHub was slow: $($slow.Text)" }
+    if ($slow.Text.Contains('one-time code')) { Exit-Proof "it asked a signed-in player to sign in: $($slow.Text)" }
+    # A sign-in GitHub refuses is still asked for again.
+    $token = $env:GH_TOKEN
+    $env:GH_TOKEN = 'ghp_notARealKey'
+    $env:HANDS_ON_OPEN_LOG = Join-Path $env:RUNNER_TEMP 'refused-opened.log'
+    $refused = Invoke-Pasted 'refused'
+    $env:GH_TOKEN = $token
+    if (-not $refused.Text.Contains('one-time code')) { Exit-Proof "a refused sign-in was not asked for again: $($refused.Text)" }
 
     # Signing in from the link (shyden-labs/hands-on#123): gh waited for Enter before it looked for the approval, so one
     # made by clicking the link was never seen, and the install sat still. No one can type a code here, so a stand-in gh
