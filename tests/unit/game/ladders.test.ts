@@ -64,6 +64,14 @@ describe('every new medal', () => {
     // The play-style ladders of shyden-labs/hands-on#41: play-style.test.ts.
     'combo',
     'bests',
+    'partialdays',
+    'fulldays',
+    // Surprises (shyden-labs/hands-on#42): surprises.test.ts.
+    'marathon',
+    'metronome',
+    'tiny',
+    'onelang',
+    'surprise',
     // Projects in one day and one week (shyden-labs/hands-on#40): projects-at-once.test.ts.
     'projday',
     'projweek',
@@ -72,6 +80,8 @@ describe('every new medal', () => {
     'switches',
     'keptgoing',
     'solid',
+    // Projects side by side (shyden-labs/hands-on#55): projects-side-by-side.test.ts.
+    'together',
     ...TOPICS.slice(16).map(([id]) => `topic-${id}`),
   ]);
   const added = ACHIEVEMENTS.filter((a) => !a.hidden && !old.has(a.id) && !later.has(a.card));

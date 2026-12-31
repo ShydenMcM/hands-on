@@ -684,6 +684,134 @@ Object.assign(ART, {
     box(26, 54, 12, 24, 3, S) + box(44, 44, 12, 34, 3, S) + box(62, 28, 12, 50, 3, N) + line('M22 42H80', R, 3) + starAt(68, 20, 7, Y),
   ],
 } satisfies Record<string, Picture>);
+// Hands-on modes (shyden-labs/hands-on#41): a bat and ball for taking turns, and a steering wheel for doing it all.
+Object.assign(ART, {
+  partialdays: ['#ffd9d0', '#7a2416', line('M34 70L22 82', N, 8) + dot(46, 50, 22, R) + dot(76, 28, 8, W)],
+  fulldays: ['#d6e4ff', '#12306b', dot(50, 52, 28, N) + dot(50, 52, 20, W) + line('M30 52H70M50 52V72', N, 6) + dot(50, 52, 7, Y)],
+} satisfies Record<string, Picture>);
+// Surprises (shyden-labs/hands-on#42). The sun's turns: level with the horizon at an equinox, high or low at a solstice.
+const sunAt = (y: number) => many(8, (i) => turn(i * 45, line(`M50 ${y - 18}V${y - 15}`, Y, 4), 50, y)) + dot(50, y, 10, Y);
+const HORIZON = line('M20 56H80', W, 4);
+Object.assign(ART, {
+  marathon: [
+    '#d9f5e6',
+    '#0f4a33',
+    line('M32 68C48 68 34 52 50 52S60 40 60 40', S, 7) + dot(32, 67, 5, N) + fill('M60 26L76 32L60 38Z', R) + line('M60 26V48', W, 4),
+  ],
+  metronome: [
+    '#f3e3cf',
+    '#54320f',
+    fill('M38 22H62L74 80H26Z', O) + box(22, 76, 56, 7, 3, K) + line('M50 72L66 30', W, 4) + dot(61, 43, 6, Y),
+  ],
+  tiny: ['#e7dcff', '#3a1f78', fill('M32 26H68L82 44L50 80L18 44Z', B) + line('M18 44H82M32 26L42 44L50 80L58 44L68 26', W, 3)],
+  onelang: [
+    '#d6efff',
+    '#0f3c5c',
+    box(20, 26, 60, 40, 9, W) + fill('M34 64V80L50 64Z', W) + dot(34, 46, 5, R) + dot(50, 46, 5, N) + dot(66, 46, 5, P),
+  ],
+  'mode-auto': [
+    '#dfe6f2',
+    '#27344f',
+    line('M50 30V20', W, 4) +
+      dot(50, 18, 5, R) +
+      box(26, 30, 48, 40, 10, S) +
+      dot(40, 48, 6, K) +
+      dot(60, 48, 6, K) +
+      line('M40 61H60', K, 4),
+  ],
+  'mode-all': ['#ffe6f1', '#6b1740', dot(50, 34, 16, R) + dot(35, 60, 16, B) + dot(65, 60, 16, N)],
+  round: ['#fff1c9', '#5f4300', dot(50, 50, 30, Y) + dot(50, 50, 22, O) + line('M50 38V62M38 50H62', W, 6)],
+  palindrome: ['#e0f7f4', '#0d4a44', line('M50 20V80', W, 4) + fill('M42 30V70L18 50Z', B) + fill('M58 30V70L82 50Z', P)],
+  'turn-mar': [
+    '#e2f7d5',
+    '#2a5416',
+    sunAt(52) + box(18, 56, 64, 26, 0, '#2a5416') + HORIZON + line('M36 66Q40 60 44 66M56 66Q60 60 64 66', N, 4),
+  ],
+  'turn-jun': ['#cfeaff', '#0f4b80', sunAt(38) + box(18, 56, 64, 26, 0, '#0f4b80') + HORIZON],
+  'turn-sep': [
+    '#ffe2c7',
+    '#6d3206',
+    sunAt(52) +
+      box(18, 56, 64, 26, 0, '#6d3206') +
+      HORIZON +
+      turn(-30, fill('M34 60Q44 62 40 72Q30 70 34 60Z', O), 38, 66) +
+      turn(30, fill('M58 60Q68 62 64 72Q54 70 58 60Z', R), 62, 66),
+  ],
+  'turn-dec': [
+    '#dfe3ff',
+    '#1a2260',
+    sunAt(62) + box(18, 56, 64, 26, 0, '#1a2260') + HORIZON + dot(34, 36, 3) + dot(64, 32, 3) + dot(48, 28, 2),
+  ],
+  'turn-all': [
+    '#e9e4ff',
+    '#2b1e66',
+    dot(50, 50, 12, Y) +
+      `<ellipse cx="50" cy="50" rx="32" ry="20" fill="none" stroke="${S}" stroke-width="3"/>` +
+      dot(82, 50, 6, B) +
+      dot(18, 50, 6, B) +
+      dot(50, 30, 5, N) +
+      dot(50, 70, 7, N),
+  ],
+  'lucky-sevens': [
+    '#ffd9d6',
+    '#7a1414',
+    box(18, 30, 64, 40, 7, W) + many(3, (i) => line(`M${24 + i * 20} 40H${36 + i * 20}L${28 + i * 20} 60`, R, 5)),
+  ],
+} satisfies Record<string, Picture>);
+// Projects side by side (shyden-labs/hands-on#55): one picture for each of the card's 15 one-off medals.
+const ring = (x: number, r: number, c: string) => `<circle cx="${x}" cy="50" r="${r}" fill="none" stroke="${c}" stroke-width="5"/>`;
+const plate = (x: number, c: string) => `<ellipse cx="${x}" cy="42" rx="6" ry="2.5" fill="${c}"/>`;
+Object.assign(ART, {
+  'together-quick': [
+    '#d8e6ff',
+    '#1d3a7a',
+    box(16, 38, 22, 24, 4, B) + box(62, 38, 22, 24, 4, P) + fill('M54 28L42 52h8l-4 20 12-26h-8Z', Y),
+  ],
+  'together-shifts': ['#fff0c8', '#6b4a0a', dot(34, 50, 11, Y) + dot(66, 50, 11, S) + dot(71, 45, 9, '#fff0c8')],
+  'together-back': [
+    '#e0f0ff',
+    '#14406b',
+    box(16, 40, 18, 20, 4, B) + box(66, 40, 18, 20, 4, P) + line('M40 45h20l-6-6', K, 4) + line('M60 56H40l6 6', K, 4),
+  ],
+  'together-start': ['#d4f0e4', '#0e5a3a', box(18, 36, 28, 28, 4, B) + box(54, 36, 28, 28, 4, N) + starAt(32, 50, 8) + starAt(68, 50, 8)],
+  'together-circle': [
+    '#e6dcff',
+    '#3a1d7a',
+    line('M57 30Q74 40 72 58M62 70H38M28 58Q26 40 43 30', K, 3) + dot(50, 28, 7, B) + dot(30, 66, 7, P) + dot(70, 66, 7, N),
+  ],
+  'together-three': ['#ffe6f0', '#7a1d4a', ring(32, 11, B) + ring(50, 11, P) + ring(68, 11, N)],
+  'together-fair': [
+    '#f0e6d0',
+    '#5c3c13',
+    line('M50 28V70M28 34h44', K, 4) +
+      line('M28 34l-8 18M28 34l8 18M72 34l-8 18M72 34l8 18', K, 2) +
+      fill('M18 52h20a10 6 0 0 1-20 0Z', B) +
+      fill('M62 52h20a10 6 0 0 1-20 0Z', P) +
+      box(40, 70, 20, 5, 2, K),
+  ],
+  'together-sweep': ['#fff4d6', '#6b4a0a', line('M66 22L46 56', O, 5) + fill('M36 52l18 8-6 18-20-8Z', Y) + starAt(70, 64, 5, W, 4)],
+  'together-home': ['#ffd9d6', '#7a1414', fill('M24 52L50 28l26 24Z', R) + box(32, 50, 36, 26, 2, W) + box(45, 60, 10, 16, 2, O)],
+  'together-roll': [
+    '#e0f0ff',
+    '#14406b',
+    box(30, 24, 40, 54, 4, W) +
+      box(42, 20, 16, 8, 3, K) +
+      many(3, (i) => line(`M36 ${42 + i * 12}l4 4 7-8`, N, 3) + box(52, 40 + i * 12, 12, 4, 2, S)),
+  ],
+  'together-tour': [
+    '#ffe0c8',
+    '#7a2e0a',
+    fill('M50 22c-11 0-18 8-18 18 0 14 18 34 18 34s18-20 18-34c0-10-7-18-18-18Z', R) + dot(50, 40, 7, W),
+  ],
+  'together-month': ['#ffd9d6', '#7a1414', box(26, 28, 48, 46, 5, W) + box(26, 28, 48, 12, 5, R) + text('10', 22, K, 66)],
+  'together-week': ['#d8e6ff', '#1d3a7a', many(7, (i) => box(19 + i * 9, 39, 6, 9, 2, B) + box(19 + i * 9, 52, 6, 9, 2, P))],
+  'together-five': [
+    '#e6dcff',
+    '#3a1d7a',
+    [B, P, N, Y, O].map((c, i) => line(`M${26 + i * 12} 72V44`, K, 2) + plate(26 + i * 12, c)).join(''),
+  ],
+  'together-year': ['#d4f0e4', '#0e5a3a', fill('M44 26h12l18 50H26Z', K) + many(4, (i) => box(48.5, 32 + i * 11, 3, 6, 1, Y))],
+} satisfies Record<string, Picture>);
 /** A day of the week by its letter, all or part of the week by how many days, and every day so many times by that number. */
 function dayWord(tail: string): string {
   if (tail === 'all') return '7';
