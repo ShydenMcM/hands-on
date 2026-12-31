@@ -16,7 +16,7 @@
 # HANDS_ON_TTY: where the answers are typed (the terminal); the automatic checks give a file of answers.
 set -eu
 
-NODE_VERSION=26.15.0
+NODE_VERSION=26.15.1
 TEMPLATE=shyden-labs/hands-on
 # The release this script is attached to, stamped by scripts/stamp-version.sh when the release is made; empty when it
 # is run from the repository (shyden-labs/hands-on#156).
@@ -149,7 +149,7 @@ open_copy() {
     return 0
   fi
   wait="${HANDS_ON_PAGE_WAIT:-180}" waited=0
-  until curl -fsI -o /dev/null "$page" 2>/dev/null; do
+  until web -fsI -o /dev/null "$page" 2>/dev/null; do
     if [ "$waited" -ge "$wait" ]; then
       [ -z "$repo" ] || { say '   Opening your repository in your browser.'; open_page "$repo"; }
       return 1
@@ -197,12 +197,23 @@ again() {
   done
 }
 
+# Every download stops when its connection stalls (shyden-labs/hands-on#267): curl has no read time limit of its own,
+# so one that stops sending would hold the install for ever. Under 1000 bytes a second for 30 s, or no connection
+# in 30 s, stops it, as dnf's own minrate and timeout do; wget's --timeout is its time with no data. wget tries 20
+# times by itself, so once here: again() does the trying again, naming each failure.
+web() {
+  curl --connect-timeout 30 --speed-limit 1000 --speed-time 30 "$@"
+}
+web_wget() {
+  wget --timeout=30 --tries=1 "$@"
+}
+
 # Where GitHub sends gh's "latest" link: the newest release, with no API call, so no API limit.
 gh_latest() {
   if command -v curl >/dev/null 2>&1; then
-    curl --fail --silent --show-error --head --output /dev/null --write-out '%{redirect_url}' https://github.com/cli/cli/releases/latest
+    web --fail --silent --show-error --head --output /dev/null --write-out '%{redirect_url}' https://github.com/cli/cli/releases/latest
   else
-    wget --max-redirect=0 --server-response --spider https://github.com/cli/cli/releases/latest 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tr -d '\r' | grep .
+    web_wget --max-redirect=0 --server-response --spider https://github.com/cli/cli/releases/latest 2>&1 | sed -n 's/^ *[Ll]ocation: *//p' | tr -d '\r' | grep .
   fi
 }
 
@@ -288,9 +299,9 @@ fetch() {
   url="$1"
   into="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl --fail --silent --show-error --location --output "$into" "$url"
+    web --fail --silent --show-error --location --output "$into" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget --quiet --output-document="$into" "$url"
+    web_wget --quiet --output-document="$into" "$url"
   else
     fail 'this computer has neither curl nor wget, the programs that download files.' \
       'Install curl with your system'"'"'s software centre, then run this again.'
@@ -550,8 +561,20 @@ fi
 
 # --- 6. Signing in to GitHub ----------------------------------------------------------------------------------
 next 'Signing in to GitHub'
-if limited 'gh auth status' 60 gh auth status >/dev/null 2>&1; then
+# gh fails, calling the sign-in invalid, both when GitHub refuses it and when GitHub never answers; only the reason it
+# gives tells them apart. Without an answer the sign-in on this computer is kept (shyden-labs/hands-on#294).
+# gh itself gives up after 60 s (measured on CI), so its limit here is past that.
+signed=yes
+checked="$(limited 'gh auth status' 90 gh auth status 2>&1)" ||
+  case "$checked" in
+    *'status code: 4'* | *'HTTP 4'*) signed=no ;;
+    *'Error: '*) signed=unchecked ;;
+    *) signed=no ;;
+  esac
+if [ "$signed" = yes ]; then
   say 'You are already signed in to GitHub.'
+elif [ "$signed" = unchecked ]; then
+  say 'GitHub did not answer in time to check your sign-in, so the one on this computer is used.'
 else
   say "GitHub's sign-in page opens in your browser. Sign in (or make a free account), type the one-time code shown"
   say 'below, and press Authorize. This carries on by itself once you have.'
